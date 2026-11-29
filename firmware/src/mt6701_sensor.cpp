@@ -1,7 +1,9 @@
 #include "mt6701_sensor.h"
 #include "driver/spi_master.h"
 
-static const float ALPHA = 0.4;
+static const float ALPHA_MIN = 0.08f; // Heavy smoothing at standstill to reject sub-LSB jitter
+static const float ALPHA_MAX = 0.75f; // Near-zero phase lag when moving so stiff detents/endstops never oscillate
+static const float ALPHA_DELTA_SCALE = 320.0f; // Full bandwidth reached by ~0.18 deg/sample (~5 rad/s at 5 kHz)
 
 
 static uint8_t tableCRC6[64] = {
@@ -94,7 +96,7 @@ void MT6701Sensor::init() {
 
 float MT6701Sensor::getSensorAngle() {
     uint32_t now = micros();
-    if (now - last_update_ > 100) {
+    if (now - last_update_ > 80) {
       
       esp_err_t ret=spi_device_polling_transmit(spi_device_, &spi_transaction_);
       assert(ret==ESP_OK);
@@ -105,6 +107,9 @@ float MT6701Sensor::getSensorAngle() {
       uint8_t field_status = (spi_32 >> 6) & 0x3;
       uint8_t push_status = (spi_32 >> 8) & 0x1;
       uint8_t loss_status = (spi_32 >> 9) & 0x1;
+      (void)field_status;
+      (void)push_status;
+      (void)loss_status;
 
       uint8_t received_crc = spi_32 & 0x3F;
       uint8_t calculated_crc = CRC6_43_18bit(spi_32 >> 6);
@@ -113,8 +118,22 @@ float MT6701Sensor::getSensorAngle() {
         float new_angle = (float)angle_spi * 2 * PI / 16384;
         float new_x = cosf(new_angle);
         float new_y = sinf(new_angle);
-        x_ = new_x * ALPHA + x_ * (1-ALPHA);
-        y_ = new_y * ALPHA + y_ * (1-ALPHA);
+        if (!initialized_) {
+          x_ = new_x;
+          y_ = new_y;
+          initialized_ = true;
+        } else {
+          // Chord distance between unit vectors measures instantaneous angular change without atan2/wraparound
+          float dx = new_x - x_;
+          float dy = new_y - y_;
+          float chord = sqrtf(dx * dx + dy * dy);
+          float alpha = ALPHA_MIN + (ALPHA_MAX - ALPHA_MIN) * fminf(1.0f, chord * ALPHA_DELTA_SCALE);
+          x_ = new_x * alpha + x_ * (1.0f - alpha);
+          y_ = new_y * alpha + y_ * (1.0f - alpha);
+          float norm_inv = 1.0f / sqrtf(x_ * x_ + y_ * y_);
+          x_ *= norm_inv;
+          y_ *= norm_inv;
+        }
       } else {
         error_ = {
           .error = true,

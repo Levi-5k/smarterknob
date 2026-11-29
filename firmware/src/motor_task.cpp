@@ -40,6 +40,17 @@ static const float INERTIA_FOLLOW_V_PER_RAD_S = 0.04f;
 static const uint32_t INERTIA_GRAB_DETECT_MILLIS = 25;
 static const uint32_t INERTIA_BOOST_DETECT_MILLIS = 40;
 static const uint32_t ENDSTOP_REARM_LOCKOUT_MILLIS = 80;
+static const uint32_t ENDSTOP_STEP_DEBOUNCE_MS = 40;
+static const float MAX_STABLE_SPRING_P = 65.0f; // Nyquist-safe ceiling on 5V gimbal motor without phase-lag limit cycles
+
+// Passive micro-vibration detection (reduces spring gain + widens deadzone when buzzing; never injects delayed velocity)
+static const float VIB_BARELY_MOVING_RAD_PER_SEC = 1.2f;
+static const float VIB_ANG_FAST_ALPHA = 0.30f;
+static const float VIB_ANG_SLOW_ALPHA = 0.008f;
+static const float VIB_VEL_NET_ALPHA = 0.04f;
+static const float VIB_MIN_ANG_OSC_RAD = 0.0014f;
+static const float VIB_MIN_VEL_OSC_RAD_PER_SEC = 0.65f;
+static const float VIB_MAX_GAIN_REDUCTION = 0.75f;
 
 
 MotorTask::MotorTask(const uint8_t task_core, Configuration& configuration) : Task("Motor", 4000, 1, task_core), configuration_(configuration) {
@@ -131,12 +142,24 @@ void MotorTask::run() {
     float detent_scale_lpf = 1.0f;
     float windowed_velocity = 0.0f;
     float prev_vel_angle = current_detent_center;
+    float prev_travel_angle = current_detent_center;
+    float monotonic_travel = 0.0f;
+    int32_t consecutive_detent_steps = 0;
     uint32_t last_vel_sample_us = micros();
     bool inertia_rearm_ready = true;
     bool inertia_hand_driven = false;
     uint32_t grab_detect_start_ms = 0;
     uint32_t boost_detect_start_ms = 0;
     uint32_t last_oob_ms = 0;
+    uint32_t last_coast_stop_ms = 0;
+
+    float vib_ang_fast = current_detent_center;
+    float vib_ang_slow = current_detent_center;
+    float vib_vel_net = 0.0f;
+    float vib_level = 0.0f;
+    int8_t vib_prev_osc_sign = 0;
+    uint32_t vib_last_flip_us = 0;
+
     uint32_t last_loop_us = micros();
     float configured_pid_d = 0.0f;
     bool telemetry_enabled = false;
@@ -154,15 +177,19 @@ void MotorTask::run() {
                     virtual_velocity = 0.0f;
                     velocity_lpf = 0.0f;
                     windowed_velocity = 0.0f;
+                    monotonic_travel = 0.0f;
+                    consecutive_detent_steps = 0;
                     inertia_rearm_ready = true;
                     inertia_hand_driven = false;
                     grab_detect_start_ms = 0;
                     boost_detect_start_ms = 0;
                     last_oob_ms = 0;
+                    last_coast_stop_ms = 0;
                     calibrate();
                     last_loop_us = micros();
                     last_vel_sample_us = last_loop_us;
                     prev_vel_angle = rotation_sign * motor.shaftAngle();
+                    prev_travel_angle = prev_vel_angle;
                     break;
                 case CommandType::CONFIG: {
                     // Check new config for validity
@@ -204,11 +231,16 @@ void MotorTask::run() {
                     if (mode_or_pos_changed) {
                         virtual_velocity = 0.0f;
                         detent_scale_lpf = 1.0f;
+                        monotonic_travel = 0.0f;
+                        consecutive_detent_steps = 0;
                         inertia_rearm_ready = true;
                         inertia_hand_driven = false;
                         grab_detect_start_ms = 0;
                         boost_detect_start_ms = 0;
                         last_oob_ms = 0;
+                        last_coast_stop_ms = 0;
+                        vib_level = 0.0f;
+                        vib_prev_osc_sign = 0;
                     }
 
                     // Change haptic input mode
@@ -274,6 +306,9 @@ void MotorTask::run() {
                     last_loop_us = micros();
                     last_vel_sample_us = last_loop_us;
                     prev_vel_angle = rotation_sign * motor.shaftAngle();
+                    prev_travel_angle = prev_vel_angle;
+                    monotonic_travel = 0.0f;
+                    consecutive_detent_steps = 0;
                     break;
                 }
                 case CommandType::TOGGLE_INVERT: {
@@ -282,11 +317,20 @@ void MotorTask::run() {
                     virtual_velocity = 0.0f;
                     velocity_lpf = 0.0f;
                     windowed_velocity = 0.0f;
+                    monotonic_travel = 0.0f;
+                    consecutive_detent_steps = 0;
                     inertia_rearm_ready = true;
                     inertia_hand_driven = false;
                     grab_detect_start_ms = 0;
+                    last_coast_stop_ms = 0;
                     float fresh_angle = rotation_sign * motor.shaftAngle();
                     prev_vel_angle = fresh_angle;
+                    prev_travel_angle = fresh_angle;
+                    vib_ang_fast = fresh_angle;
+                    vib_ang_slow = fresh_angle;
+                    vib_vel_net = 0.0f;
+                    vib_level = 0.0f;
+                    vib_prev_osc_sign = 0;
                     last_vel_sample_us = micros();
                     current_detent_center = fresh_angle + latest_sub_position_unit * config.position_width_radians;
                     snprintf(buf_, sizeof(buf_), "Rotation inverted: %s", invert_rotation ? "ON" : "OFF");
@@ -312,25 +356,76 @@ void MotorTask::run() {
 
         // Read fresh zero-lag shaft angle right after motor.loopFOC() updated the sensor
         float shaft_angle = rotation_sign * motor.shaftAngle();
+        vib_ang_fast += VIB_ANG_FAST_ALPHA * (shaft_angle - vib_ang_fast);
+        vib_ang_slow += VIB_ANG_SLOW_ALPHA * (shaft_angle - vib_ang_slow);
+        float ang_osc = vib_ang_fast - vib_ang_slow;
+
         uint32_t vel_elapsed_us = now_us - last_vel_sample_us;
         if (vel_elapsed_us >= VELOCITY_SAMPLE_PERIOD_US) {
             windowed_velocity = (shaft_angle - prev_vel_angle) / (vel_elapsed_us * 1e-6f);
             prev_vel_angle = shaft_angle;
             last_vel_sample_us = now_us;
             velocity_lpf += INERTIA_VELOCITY_LPF_ALPHA * (windowed_velocity - velocity_lpf);
+            vib_vel_net += VIB_VEL_NET_ALPHA * (windowed_velocity - vib_vel_net);
+
+            // Track continuous monotonic one-way travel so a single-detent spring snap never unlocks flywheel/fade
+            float d_travel = shaft_angle - prev_travel_angle;
+            prev_travel_angle = shaft_angle;
+            if (monotonic_travel * d_travel < -1e-5f) {
+                monotonic_travel = d_travel;
+                consecutive_detent_steps = 0;
+            } else {
+                monotonic_travel += d_travel;
+            }
+            if (fabsf(velocity_lpf) < 0.8f) {
+                monotonic_travel *= 0.85f;
+                if (fabsf(velocity_lpf) < 0.4f) {
+                    consecutive_detent_steps = 0;
+                }
+            }
         }
         float shaft_velocity = windowed_velocity;
+        float vel_osc = windowed_velocity - vib_vel_net;
+
+        // Detect sustained mechanical vibration/buzz when the knob is barely moving overall
+        bool barely_moving = fabsf(vib_vel_net) < VIB_BARELY_MOVING_RAD_PER_SEC && virtual_velocity == 0.0f;
+        if (barely_moving && fabsf(ang_osc) > VIB_MIN_ANG_OSC_RAD && fabsf(vel_osc) > VIB_MIN_VEL_OSC_RAD_PER_SEC) {
+            int8_t osc_sign = (vel_osc > 0.0f) ? 1 : -1;
+            if (vib_prev_osc_sign != 0 && osc_sign != vib_prev_osc_sign) {
+                uint32_t flip_gap_us = now_us - vib_last_flip_us;
+                // Half-cycle between 1.2 ms and 50 ms corresponds to ~10 Hz - 415 Hz mechanical buzz
+                if (flip_gap_us >= 1200 && flip_gap_us <= 50000) {
+                    float step_boost = 0.28f * CLAMP<float>(fabsf(vel_osc) / 0.8f, 0.2f, 2.0f);
+                    vib_level = CLAMP<float>(vib_level + step_boost, 0.0f, 1.0f);
+                }
+                vib_last_flip_us = now_us;
+            } else if (vib_prev_osc_sign == 0) {
+                vib_last_flip_us = now_us;
+            }
+            vib_prev_osc_sign = osc_sign;
+        }
+
+        if (!barely_moving) {
+            vib_level *= 0.96f; // Restore 100% crispness within ~10 ms as soon as user turns the knob
+            vib_prev_osc_sign = 0;
+        } else {
+            vib_level *= 0.9993f; // ~285 ms smooth recovery once vibration stops
+            if (vib_level < 0.005f) {
+                vib_level = 0.0f;
+            }
+        }
 
         // If we are not moving and we're close to the center (but not exactly there), slowly adjust the centerpoint to match the current position
+        uint32_t now_ms = millis();
         idle_check_velocity_ewma = shaft_velocity * IDLE_VELOCITY_EWMA_ALPHA + idle_check_velocity_ewma * (1 - IDLE_VELOCITY_EWMA_ALPHA);
         if (fabsf(idle_check_velocity_ewma) > IDLE_VELOCITY_RAD_PER_SEC || virtual_velocity != 0.0f) {
             last_idle_start = 0;
         } else {
             if (last_idle_start == 0) {
-                last_idle_start = millis();
+                last_idle_start = now_ms;
             }
         }
-        if (last_idle_start > 0 && millis() - last_idle_start > IDLE_CORRECTION_DELAY_MILLIS && fabsf(shaft_angle - current_detent_center) < IDLE_CORRECTION_MAX_ANGLE_RAD) {
+        if (last_idle_start > 0 && now_ms - last_idle_start > IDLE_CORRECTION_DELAY_MILLIS && fabsf(shaft_angle - current_detent_center) < IDLE_CORRECTION_MAX_ANGLE_RAD) {
             current_detent_center = shaft_angle * IDLE_CORRECTION_RATE_ALPHA + current_detent_center * (1 - IDLE_CORRECTION_RATE_ALPHA);
         }
 
@@ -340,33 +435,60 @@ void MotorTask::run() {
         float snap_point_radians = config.position_width_radians * config.snap_point;
         float bias_radians = config.position_width_radians * config.snap_point_bias;
         float snap_point_radians_decrease = snap_point_radians + (current_position <= 0 ? bias_radians : -bias_radians);
-        float snap_point_radians_increase = -snap_point_radians + (current_position >= 0 ? -bias_radians : bias_radians); 
+        float snap_point_radians_increase = -snap_point_radians + (current_position >= 0 ? -bias_radians : bias_radians);
 
         int32_t num_positions = config.max_position - config.min_position + 1;
+        bool recently_on_endstop = (last_oob_ms != 0 && (now_ms - last_oob_ms < ENDSTOP_STEP_DEBOUNCE_MS));
         if (config.position_width_radians > 0) {
-            while (angle_to_detent_center > snap_point_radians_decrease && (num_positions <= 0 || current_position > config.min_position)) {
+            // Step-count hysteresis while settling on an endstop prevents min/max display number flicker without trapping torque!
+            float min_step_mult = (recently_on_endstop && current_position == config.min_position) ? 1.35f : 1.0f;
+            float max_step_mult = (recently_on_endstop && current_position == config.max_position) ? 1.35f : 1.0f;
+            while (angle_to_detent_center > snap_point_radians_decrease * max_step_mult
+                    && (num_positions <= 0 || current_position > config.min_position)) {
                 current_detent_center += config.position_width_radians;
                 angle_to_detent_center -= config.position_width_radians;
                 current_position--;
+                consecutive_detent_steps = (consecutive_detent_steps <= 0) ? (consecutive_detent_steps - 1) : -1;
                 snap_point_radians_decrease = snap_point_radians + (current_position <= 0 ? bias_radians : -bias_radians);
+                max_step_mult = 1.0f;
             }
-            while (angle_to_detent_center < snap_point_radians_increase && (num_positions <= 0 || current_position < config.max_position)) {
+            while (angle_to_detent_center < snap_point_radians_increase * min_step_mult
+                    && (num_positions <= 0 || current_position < config.max_position)) {
                 current_detent_center -= config.position_width_radians;
                 angle_to_detent_center += config.position_width_radians;
                 current_position++;
+                consecutive_detent_steps = (consecutive_detent_steps >= 0) ? (consecutive_detent_steps + 1) : 1;
                 snap_point_radians_increase = -snap_point_radians + (current_position >= 0 ? -bias_radians : bias_radians);
+                min_step_mult = 1.0f;
             }
         }
 
         latest_sub_position_unit = -angle_to_detent_center / config.position_width_radians;
 
+        // Widen deadzone slightly if micro-vibration is detected so limit cycles collapse immediately into silence
+        float dz_rad = DEAD_ZONE_RAD * (1.0f + 1.5f * vib_level);
+        float dz_pct = DEAD_ZONE_DETENT_PERCENT * (1.0f + 1.0f * vib_level);
         float dead_zone_adjustment = CLAMP(
             angle_to_detent_center,
-            fmaxf(-config.position_width_radians * DEAD_ZONE_DETENT_PERCENT, -DEAD_ZONE_RAD),
-            fminf(config.position_width_radians * DEAD_ZONE_DETENT_PERCENT, DEAD_ZONE_RAD));
+            fmaxf(-config.position_width_radians * dz_pct, -dz_rad),
+            fminf(config.position_width_radians * dz_pct, dz_rad));
 
-        bool out_of_bounds = num_positions > 0 && ((angle_to_detent_center > 0 && current_position == config.min_position) || (angle_to_detent_center < 0 && current_position == config.max_position));
-        uint32_t now_ms = millis();
+        // Strictly one-sided instant endstop check (zero exit delay so it never pushes inward past the wall!)
+        bool out_of_bounds = num_positions > 0
+            && ((angle_to_detent_center > 0.0f && current_position == config.min_position)
+                || (angle_to_detent_center < 0.0f && current_position == config.max_position));
+
+        // Multi-detent travel gate: prevents strong coarse detent self-snaps (< 1.1 detent widths)
+        // from falsely triggering flywheel coasting or collapsing detent_scale
+        const bool has_detents = config.detent_strength_unit > 0.0f;
+        bool travel_unlocked = false;
+        if (has_detents) {
+            float min_unlock_rad = fmaxf(2.25f * config.position_width_radians, radians(12.0f));
+            travel_unlocked = (fabsf(monotonic_travel) >= min_unlock_rad) && (abs(consecutive_detent_steps) >= 2);
+        } else {
+            travel_unlocked = fabsf(monotonic_travel) >= radians(5.0f);
+        }
+        const bool moving_downhill_into_detent = (angle_to_detent_center * velocity_lpf) < 0.0f;
 
         // Virtual flywheel inertia update (supports both smooth flywheel and hybrid MagSpeed ratchet-to-freespin)
         float inertia_torque = 0.0f;
@@ -377,6 +499,9 @@ void MotorTask::run() {
                     virtual_velocity = 0.0f;
                     inertia_rearm_ready = false;
                     inertia_hand_driven = false;
+                    monotonic_travel = 0.0f;
+                    consecutive_detent_steps = 0;
+                    last_coast_stop_ms = now_ms;
                     grab_detect_start_ms = 0;
                     boost_detect_start_ms = 0;
                 }
@@ -386,24 +511,34 @@ void MotorTask::run() {
                 inertia_hand_driven = false;
             }
         } else {
-            const bool has_detents = config.detent_strength_unit > 0.0f;
             const float kick_velocity = has_detents
                 ? (config.detent_fade_speed_rad_per_sec > 0.0f ? fmaxf(2.5f, config.detent_fade_speed_rad_per_sec * 0.7f) : INERTIA_KICK_DETENT_RAD_PER_SEC)
                 : INERTIA_KICK_SMOOTH_RAD_PER_SEC;
             const bool oob_lockout_expired = (last_oob_ms == 0) || (now_ms - last_oob_ms > ENDSTOP_REARM_LOCKOUT_MILLIS);
+            const bool settle_lockout_expired = (last_coast_stop_ms == 0) || (now_ms - last_coast_stop_ms > 100);
 
-            if (oob_lockout_expired && fabsf(velocity_lpf) < kick_velocity * 0.5f) {
+            if (oob_lockout_expired && settle_lockout_expired && fabsf(velocity_lpf) < fminf(1.5f, kick_velocity * 0.4f)) {
                 inertia_rearm_ready = true;
             }
 
-            bool hand_started_spin = false;
-            if (oob_lockout_expired) {
-                if (virtual_velocity == 0.0f) {
-                    hand_started_spin = inertia_rearm_ready && fabsf(velocity_lpf) >= kick_velocity;
-                } else if (velocity_lpf * virtual_velocity < 0.0f && fabsf(velocity_lpf) >= kick_velocity) {
-                    hand_started_spin = true;
-                }
+            // If coasting and rotor reverses (caught by a strong coarse detent ridge or hand), kill coasting immediately
+            // instead of bouncing off the ridge and relaunching in reverse!
+            if (virtual_velocity != 0.0f && !inertia_hand_driven && (velocity_lpf * virtual_velocity < -0.15f)) {
+                virtual_velocity = 0.0f;
+                inertia_rearm_ready = false;
+                monotonic_travel = 0.0f;
+                consecutive_detent_steps = 0;
+                last_coast_stop_ms = now_ms;
+                grab_detect_start_ms = 0;
+                boost_detect_start_ms = 0;
             }
+
+            bool hand_started_spin = oob_lockout_expired
+                && virtual_velocity == 0.0f
+                && inertia_rearm_ready
+                && travel_unlocked
+                && (!has_detents || !moving_downhill_into_detent)
+                && fabsf(velocity_lpf) >= kick_velocity;
 
             if (hand_started_spin) {
                 virtual_velocity = CLAMP(velocity_lpf, -INERTIA_MAX_RAD_PER_SEC, INERTIA_MAX_RAD_PER_SEC);
@@ -427,9 +562,17 @@ void MotorTask::run() {
                     float dry_decay = 1.2f * inv_mass;
                     float speed = fabsf(virtual_velocity);
                     speed = speed * fmaxf(0.0f, 1.0f - visc_decay * dt) - dry_decay * dt;
-                    virtual_velocity = (speed > INERTIA_STOP_RAD_PER_SEC) ? (sgn(virtual_velocity) * speed) : 0.0f;
+                    if (speed <= INERTIA_STOP_RAD_PER_SEC) {
+                        virtual_velocity = 0.0f;
+                        inertia_rearm_ready = false;
+                        monotonic_travel = 0.0f;
+                        consecutive_detent_steps = 0;
+                        last_coast_stop_ms = now_ms;
+                    } else {
+                        virtual_velocity = sgn(virtual_velocity) * speed;
+                    }
 
-                    // Detect finger touch/grab stopping the coasting rotor
+                    // Detect finger touch/grab or final detent catch stopping the coasting rotor
                     if (virtual_velocity != 0.0f) {
                         float lag = fabsf(virtual_velocity) - sgn(virtual_velocity) * velocity_lpf;
 
@@ -445,14 +588,17 @@ void MotorTask::run() {
                             boost_detect_start_ms = 0;
                         }
 
-                        bool stopped_or_reversed = (velocity_lpf * virtual_velocity < -0.2f) || (fabsf(velocity_lpf) < fminf(0.6f, 0.4f * fabsf(virtual_velocity)));
-                        bool slowed_by_hand = (fabsf(velocity_lpf) < fabsf(virtual_velocity) * 0.5f) && (lag > 4.0f);
-                        if (stopped_or_reversed || slowed_by_hand) {
+                        bool stopped_by_hand_or_detent = fabsf(velocity_lpf) < fminf(0.6f, 0.4f * fabsf(virtual_velocity));
+                        bool slowed_by_hand_or_detent = (fabsf(velocity_lpf) < fabsf(virtual_velocity) * 0.5f) && (lag > 3.0f);
+                        if (stopped_by_hand_or_detent || slowed_by_hand_or_detent) {
                             if (grab_detect_start_ms == 0) {
                                 grab_detect_start_ms = now_ms;
-                            } else if (now_ms - grab_detect_start_ms >= INERTIA_GRAB_DETECT_MILLIS) {
+                            } else if (now_ms - grab_detect_start_ms >= 20) {
                                 virtual_velocity = 0.0f;
                                 inertia_rearm_ready = false;
+                                monotonic_travel = 0.0f;
+                                consecutive_detent_steps = 0;
+                                last_coast_stop_ms = now_ms;
                                 grab_detect_start_ms = 0;
                             }
                         } else {
@@ -477,14 +623,15 @@ void MotorTask::run() {
         }
 
         // Velocity-mapped detent strength curve:
-        // Smoothly fades detents from 0% above fade_speed up to 100% at standstill using exponent `detent_speed_curve`
+        // Only unlock velocity fade-out once multi-detent travel is confirmed (or flywheel is coasting),
+        // and never reduce detent_scale while the detent spring itself is pulling the rotor downhill!
         float target_detent_scale = 1.0f;
-        if (!out_of_bounds && config.detent_strength_unit > 0.0f) {
+        if (!out_of_bounds && has_detents) {
             float fade_speed = config.detent_fade_speed_rad_per_sec;
             if (fade_speed <= 0.0f && config.inertia_unit > 0.0f) {
                 fade_speed = DEFAULT_DETENT_FADE_RAD_PER_SEC;
             }
-            if (fade_speed > 0.0f) {
+            if (fade_speed > 0.0f && (virtual_velocity != 0.0f || travel_unlocked)) {
                 float speed_ref = fmaxf(fabsf(velocity_lpf), fabsf(virtual_velocity));
                 float u = CLAMP<float>(speed_ref / fade_speed, 0.0f, 1.0f);
                 float curve_exp = (config.detent_speed_curve > 0.0f)
@@ -492,15 +639,23 @@ void MotorTask::run() {
                     : ((config.inertia_unit > 0.0f) ? DEFAULT_DETENT_SPEED_CURVE : 1.0f);
                 target_detent_scale = (u >= 1.0f) ? 0.0f : powf(1.0f - u, curve_exp);
             }
+            if (virtual_velocity == 0.0f && moving_downhill_into_detent && target_detent_scale < detent_scale_lpf) {
+                target_detent_scale = detent_scale_lpf;
+            }
         }
         detent_scale_lpf += DETENT_SCALE_SLEW_ALPHA * (target_detent_scale - detent_scale_lpf);
         float detent_scale = out_of_bounds ? 1.0f : detent_scale_lpf;
 
-        // Original clean SmartKnob endstop + detent control, now running at 5 kHz with zero-lag angle
-        motor.PID_velocity.limit = FOC_PID_LIMIT;
-        motor.PID_velocity.P = out_of_bounds ? config.endstop_strength_unit * 4.0f : config.detent_strength_unit * FOC_PID_P * detent_scale;
-        // Scale derivative along with the curve (and 0 out of bounds) so fine-detent clicks also fade smoothly with speed
-        motor.PID_velocity.D = out_of_bounds ? 0.0f : configured_pid_d * detent_scale;
+        // Passive vibration suppression: reduce spring/derivative gain without injecting phase-lagged velocity torque
+        float vib_gain_scale = 1.0f - VIB_MAX_GAIN_REDUCTION * vib_level;
+        float vib_d_scale = 1.0f - 0.95f * vib_level;
+        float raw_p = out_of_bounds
+            ? fminf(MAX_STABLE_SPRING_P, config.endstop_strength_unit * 4.0f)
+            : fminf(MAX_STABLE_SPRING_P, config.detent_strength_unit * FOC_PID_P * detent_scale);
+        motor.PID_velocity.limit = FOC_VOLTAGE_LIMIT;
+        motor.PID_velocity.P = raw_p * vib_gain_scale;
+        // Scale derivative by 0.2x for 5 kHz vs original 1 kHz Ts, plus speed curve & vibration suppression
+        motor.PID_velocity.D = out_of_bounds ? 0.0f : (configured_pid_d * 0.2f * detent_scale * vib_d_scale);
 
         float applied_torque = 0.0f;
         float detent_torque = 0.0f;
@@ -510,31 +665,27 @@ void MotorTask::run() {
             motor.move(0);
         } else {
             float input = -angle_to_detent_center + dead_zone_adjustment;
+            bool in_active_detent = has_detents;
             if (!out_of_bounds && config.detent_positions_count > 0) {
-                bool in_detent = false;
+                in_active_detent = false;
                 for (uint8_t i = 0; i < config.detent_positions_count; i++) {
                     if (config.detent_positions[i] == current_position) {
-                        in_detent = true;
+                        in_active_detent = true;
                         break;
                     }
                 }
-                if (!in_detent) {
+                if (!in_active_detent) {
                     input = 0;
                 }
-                if (!in_detent) {
-                    input = 0;
-                }
-            }
-            if (!out_of_bounds) {
-                input *= detent_scale;
             }
             detent_torque = motor.PID_velocity(input);
-            float torque = detent_torque + inertia_torque;
-            if (out_of_bounds) {
-                // Light viscous damping on clean 1 kHz filtered velocity
-                torque -= 0.06f * velocity_lpf;
+            float settle_damping = 0.0f;
+            if (!out_of_bounds && virtual_velocity == 0.0f && in_active_detent && config.position_width_radians >= radians(3.0f)) {
+                // Critically damp steep coarse detent snaps when not coasting so they settle dead-on center without overshooting
+                settle_damping = -0.08f * detent_scale * velocity_lpf;
             }
-            torque = CLAMP<float>(torque, -FOC_PID_LIMIT, FOC_PID_LIMIT);
+            float torque = detent_torque + inertia_torque + settle_damping;
+            torque = CLAMP<float>(torque, -FOC_VOLTAGE_LIMIT, FOC_VOLTAGE_LIMIT);
             applied_torque = torque;
             torque *= rotation_sign;
             motor.move(torque);
@@ -544,7 +695,7 @@ void MotorTask::run() {
             snprintf(
                 telemetry_buf_,
                 sizeof(telemetry_buf_),
-                "TELEM t=%lu pos=%d sub=%.2f ang=%.2f vel=%.2f v_lpf=%.2f v_virt=%.2f t_det=%.2f t_iner=%.2f t_tot=%.2f d_scl=%.2f oob=%d",
+                "TELEM t=%lu pos=%d sub=%.2f ang=%.2f vel=%.2f v_lpf=%.2f v_virt=%.2f t_det=%.2f t_iner=%.2f t_tot=%.2f d_scl=%.2f oob=%d vib=%.2f",
                 (unsigned long)now_ms,
                 current_position,
                 latest_sub_position_unit,
@@ -556,7 +707,8 @@ void MotorTask::run() {
                 inertia_torque,
                 applied_torque,
                 detent_scale,
-                out_of_bounds ? 1 : 0);
+                out_of_bounds ? 1 : 0,
+                vib_level);
             log(telemetry_buf_);
             last_telemetry_ms = now_ms;
         }

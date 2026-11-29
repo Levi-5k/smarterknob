@@ -84,7 +84,7 @@ static PB_SmartKnobConfig configs[] = {
         160,
         4.0,
         7.0,
-        0.5,
+        1.5,
     },
     {
         127,

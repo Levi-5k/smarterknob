@@ -29,9 +29,10 @@ class MT6701Sensor : public Sensor {
         spi_device_handle_t spi_device_;
         spi_transaction_t spi_transaction_ = {};
 
-        float x_;
-        float y_;
-        uint32_t last_update_;
+        float x_ = 1.0f;
+        float y_ = 0.0f;
+        bool initialized_ = false;
+        uint32_t last_update_ = 0;
 
         MT6701Error error_ = {};
 };

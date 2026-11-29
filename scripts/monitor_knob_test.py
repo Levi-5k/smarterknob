@@ -32,6 +32,7 @@ TELEM_RE = re.compile(
     r"t_tot=(?P<t_tot>-?\d+\.\d+)\s+"
     r"d_scl=(?P<d_scl>-?\d+\.\d+)\s+"
     r"oob=(?P<oob>\d+)"
+    r"(?:\s+vib=(?P<vib>-?\d+\.\d+))?"
 )
 
 
@@ -49,6 +50,7 @@ class TelemetrySample:
     t_tot: float
     d_scl: float
     oob: int
+    vib: float = 0.0
 
 
 @dataclass
@@ -226,6 +228,7 @@ def main() -> int:
                         t_tot=float(match.group("t_tot")),
                         d_scl=float(match.group("d_scl")),
                         oob=int(match.group("oob")),
+                        vib=float(match.group("vib")) if match.group("vib") else 0.0,
                     )
                     summary.samples.append(s)
 
@@ -233,6 +236,7 @@ def main() -> int:
                         abs(s.v_lpf) > 0.15
                         or abs(s.v_virt) > 0.01
                         or abs(s.t_tot) > 0.15
+                        or s.vib > 0.02
                         or last_print_sample is None
                         or s.pos != last_print_sample.pos
                     )
@@ -244,6 +248,8 @@ def main() -> int:
                             flags.append(f"CLUTCH:{s.d_scl:.2f}")
                         if s.oob:
                             flags.append("ENDSTOP")
+                        if s.vib > 0.02:
+                            flags.append(f"VIB_SUPP:{s.vib:.2f}")
                         flag_str = " ".join(flags) if flags else "idle/hold"
                         vel_bar = bar(s.v_lpf, 25.0, 13)
                         print(

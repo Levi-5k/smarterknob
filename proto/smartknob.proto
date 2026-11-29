@@ -198,6 +198,35 @@ message SmartKnobConfig {
      * with more configurability in a future protocol version.
      */
     int32 led_hue = 13 [(nanopb).int_size = IS_16];
+
+    /**
+     * Simulated flywheel inertia strength.
+     *
+     * 0 disables inertia. Positive values enable coasting after a flick:
+     * - With detent_strength_unit == 0: smooth flywheel mode.
+     * - With detent_strength_unit > 0: hybrid MagSpeed ratchet-to-freespin mode.
+     */
+    float inertia_unit = 14;
+
+    /**
+     * Rotation speed (rad/s) where detents fade out completely to 0.
+     *
+     * 0 disables velocity-based detent fading (full detent strength at all speeds).
+     * Positive values smoothly fade detents from 100% at standstill down to 0% at
+     * `detent_fade_speed_rad_per_sec` using the `detent_speed_curve` exponent.
+     */
+    float detent_fade_speed_rad_per_sec = 15;
+
+    /**
+     * Shape exponent for the velocity-to-detent-strength curve:
+     *   detent_scale = (1 - clamp(|vel| / detent_fade_speed_rad_per_sec, 0, 1)) ^ detent_speed_curve
+     *
+     * - 1.0: linear ramp as the knob slows down
+     * - > 1.0 (e.g. 2.0-3.5): stays glassy-smooth until nearly stopped, then softly catches
+     * - < 1.0 (e.g. 0.4-0.7): detents come on early and stay present until spun fast
+     * If <= 0, defaults to 1.0.
+     */
+    float detent_speed_curve = 16;
 }
 
 message RequestState {}

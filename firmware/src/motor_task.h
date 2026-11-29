@@ -14,6 +14,8 @@ enum class CommandType {
     CALIBRATE,
     CONFIG,
     HAPTIC,
+    TOGGLE_INVERT,
+    TOGGLE_TELEMETRY,
 };
 
 struct HapticData {
@@ -40,6 +42,8 @@ class MotorTask : public Task<MotorTask> {
         void setConfig(const PB_SmartKnobConfig& config);
         void playHaptic(bool press);
         void runCalibration();
+        void toggleTelemetry();
+        void toggleInvertRotation();
 
         void addListener(QueueHandle_t queue);
         void setLogger(Logger* logger);
@@ -56,6 +60,7 @@ class MotorTask : public Task<MotorTask> {
 
         // BLDC motor & driver instance
         BLDCMotor motor = BLDCMotor(1);
+        char telemetry_buf_[140];
         BLDCDriver6PWM driver = BLDCDriver6PWM(PIN_UH, PIN_UL, PIN_VH, PIN_VL, PIN_WH, PIN_WL);
 
         void publish(const PB_SmartKnobState& state);

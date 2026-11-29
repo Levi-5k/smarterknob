@@ -62,6 +62,7 @@ class InterfaceTask : public Task<InterfaceTask>, public Logger {
         SerialProtocolProtobuf proto_protocol_;
 
         void changeConfig(bool next);
+        void adjustDetentCurve(float curve_delta, float fade_speed_delta);
         void updateHardware();
         void publishState();
         void applyConfig(PB_SmartKnobConfig& config, bool from_remote);

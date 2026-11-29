@@ -17,7 +17,11 @@ bool config_eq(PB_SmartKnobConfig& first, PB_SmartKnobConfig& second) {
         && strcmp(first.text, second.text) == 0
         && first.detent_positions_count == second.detent_positions_count
         && memcmp(first.detent_positions, second.detent_positions, first.detent_positions_count * sizeof(first.detent_positions[0]))
-        && first.snap_point_bias == second.snap_point_bias;
+        && first.snap_point_bias == second.snap_point_bias
+        && first.led_hue == second.led_hue
+        && first.inertia_unit == second.inertia_unit
+        && first.detent_fade_speed_rad_per_sec == second.detent_fade_speed_rad_per_sec
+        && first.detent_speed_curve == second.detent_speed_curve;
 }
 
 bool state_eq(PB_SmartKnobState& first, PB_SmartKnobState& second) {

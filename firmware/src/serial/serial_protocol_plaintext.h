@@ -9,6 +9,9 @@
 
 typedef std::function<void(void)> DemoConfigChangeCallback;
 typedef std::function<void(void)> StrainCalibrationCallback;
+typedef std::function<void(void)> InvertRotationCallback;
+typedef std::function<void(void)> TelemetryToggleCallback;
+typedef std::function<void(float, float)> DetentCurveAdjustCallback;
 
 class SerialProtocolPlaintext : public SerialProtocol {
     public:
@@ -18,7 +21,12 @@ class SerialProtocolPlaintext : public SerialProtocol {
         void loop() override;
         void handleState(const PB_SmartKnobState& state) override;
 
-        void init(DemoConfigChangeCallback demo_config_change_callback, StrainCalibrationCallback strain_calibration_callback);
+        void init(
+            DemoConfigChangeCallback demo_config_change_callback,
+            StrainCalibrationCallback strain_calibration_callback,
+            InvertRotationCallback invert_rotation_callback = nullptr,
+            TelemetryToggleCallback telemetry_toggle_callback = nullptr,
+            DetentCurveAdjustCallback detent_curve_adjust_callback = nullptr);
     
     private:
         Stream& stream_;
@@ -26,4 +34,7 @@ class SerialProtocolPlaintext : public SerialProtocol {
         PB_SmartKnobState latest_state_ = {};
         DemoConfigChangeCallback demo_config_change_callback_;
         StrainCalibrationCallback strain_calibration_callback_;
+        InvertRotationCallback invert_rotation_callback_;
+        TelemetryToggleCallback telemetry_toggle_callback_;
+        DetentCurveAdjustCallback detent_curve_adjust_callback_;
 };

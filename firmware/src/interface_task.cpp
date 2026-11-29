@@ -15,6 +15,9 @@
 #include "util.h"
 
 #if SK_LEDS
+#ifndef SK_LED_MAX_BRIGHTNESS
+#define SK_LED_MAX_BRIGHTNESS 16
+#endif
 CRGB leds[NUM_LEDS];
 #endif
 
@@ -40,8 +43,68 @@ static PB_SmartKnobConfig configs[] = {
     // pb_size_t detent_positions_count;
     // int32_t detent_positions[5];
     // float snap_point_bias;
-    // int8_t led_hue;
+    // int16_t led_hue;
+    // float inertia_unit;
+    // float detent_fade_speed_rad_per_sec;
+    // float detent_speed_curve;
 
+    {
+        0,
+        0,
+        9,
+        0,
+        -1, // max position < min position indicates no bounds
+        5 * PI / 180,
+        0,
+        1,
+        1.1,
+        "Unbounded\nFlywheel",
+        0,
+        {},
+        0,
+        120,
+        3.5,
+        0,
+        0,
+    },
+    {
+        0,
+        0,
+        10,
+        0,
+        -1, // max position < min position indicates no bounds
+        6 * PI / 180,
+        10,
+        1,
+        1.1,
+        "MagSpeed\nRatchet + spin",
+        0,
+        {},
+        0,
+        160,
+        4.0,
+        7.0,
+        0.5,
+    },
+    {
+        127,
+        0,
+        11,
+        0,
+        720,
+        1 * PI / 180,
+        8,
+        255,
+        1.1,
+        "Bounded 0-255\nFlywheel",
+        0,
+        {},
+        0,
+        95,
+        3.5,
+        5.5,
+        2.0,
+    },
     {
         0,
         0,
@@ -50,13 +113,16 @@ static PB_SmartKnobConfig configs[] = {
         -1, // max position < min position indicates no bounds
         10 * PI / 180,
         0,
-        1,
+        9,
         1.1,
         "Unbounded\nNo detents",
         0,
         {},
         0,
         200,
+        0,
+        0,
+        0,
     },
     {
         0,
@@ -66,11 +132,14 @@ static PB_SmartKnobConfig configs[] = {
         10,
         10 * PI / 180,
         0,
-        1,
+        9,
         1.1,
         "Bounded 0-10\nNo detents",
         0,
         {},
+        0,
+        0,
+        0,
         0,
         0,
     },
@@ -89,6 +158,9 @@ static PB_SmartKnobConfig configs[] = {
         {},
         0,
         73,
+        0,
+        0,
+        0,
     },
     {
         0,
@@ -105,6 +177,9 @@ static PB_SmartKnobConfig configs[] = {
         {},
         0,
         157,
+        0,
+        0,
+        0,
     },
     {
         0,
@@ -121,6 +196,9 @@ static PB_SmartKnobConfig configs[] = {
         {},
         0,
         45,
+        0,
+        0,
+        0,
     },
     {
         127,
@@ -137,6 +215,9 @@ static PB_SmartKnobConfig configs[] = {
         {},
         0,
         219,
+        0,
+        0,
+        0,
     },
     {
         127,
@@ -153,6 +234,9 @@ static PB_SmartKnobConfig configs[] = {
         {},
         0,
         25,
+        0,
+        0,
+        0,
     },
     {
         0,
@@ -169,6 +253,9 @@ static PB_SmartKnobConfig configs[] = {
         {},
         0,
         200,
+        0,
+        0,
+        0,
     },
     {
         0,
@@ -183,6 +270,9 @@ static PB_SmartKnobConfig configs[] = {
         "Coarse values\nWeak detents",
         0,
         {},
+        0,
+        0,
+        0,
         0,
         0,
     },
@@ -201,6 +291,9 @@ static PB_SmartKnobConfig configs[] = {
         {2, 10, 21, 22},
         0,
         73,
+        0,
+        0,
+        0,
     },
     {
         0,
@@ -217,6 +310,9 @@ static PB_SmartKnobConfig configs[] = {
         {},
         0.4,
         157,
+        0,
+        0,
+        0,
     },
 };
 
@@ -305,6 +401,12 @@ void InterfaceTask::run() {
                 log("  FAILED to save config!!!");
             }
         }
+    }, [this] () {
+        motor_task_.toggleInvertRotation();
+    }, [this] () {
+        motor_task_.toggleTelemetry();
+    }, [this] (float curve_delta, float fade_speed_delta) {
+        adjustDetentCurve(curve_delta, fade_speed_delta);
     });
 
     // Start in legacy protocol mode
@@ -379,6 +481,38 @@ void InterfaceTask::changeConfig(bool next) {
     applyConfig(configs[current_config_], false);
 }
 
+void InterfaceTask::adjustDetentCurve(float curve_delta, float fade_speed_delta) {
+    PB_SmartKnobConfig updated = latest_config_;
+    // Preserve current position without resetting detent center
+    updated.position = latest_config_.position;
+    updated.sub_position_unit = latest_config_.sub_position_unit;
+
+    if (curve_delta != 0.0f) {
+        float cur = updated.detent_speed_curve > 0.0f ? updated.detent_speed_curve : 2.0f;
+        updated.detent_speed_curve = CLAMP<float>(cur + curve_delta, 0.25f, 8.0f);
+        if (updated.detent_fade_speed_rad_per_sec <= 0.0f) {
+            updated.detent_fade_speed_rad_per_sec = 6.5f;
+        }
+    }
+    if (fade_speed_delta != 0.0f) {
+        updated.detent_fade_speed_rad_per_sec = CLAMP<float>(updated.detent_fade_speed_rad_per_sec + fade_speed_delta, 0.0f, 30.0f);
+    }
+
+    if (!remote_controlled_) {
+        configs[current_config_].detent_speed_curve = updated.detent_speed_curve;
+        configs[current_config_].detent_fade_speed_rad_per_sec = updated.detent_fade_speed_rad_per_sec;
+    }
+
+    snprintf(
+        buf_,
+        sizeof(buf_),
+        "Detent curve: exp=%.2f, fade_speed=%.1f rad/s",
+        updated.detent_speed_curve,
+        updated.detent_fade_speed_rad_per_sec);
+    log(buf_);
+    applyConfig(updated, remote_controlled_);
+}
+
 void InterfaceTask::updateHardware() {
     // How far button is pressed, in range [0, 1]
     float press_value_unit = 0;
@@ -441,7 +575,7 @@ void InterfaceTask::updateHardware() {
 
             #if SK_LEDS
                 for (uint8_t i = 0; i < NUM_LEDS; i++) {
-                    leds[i] = CRGB::Red;
+                    leds[i] = CRGB(SK_LED_MAX_BRIGHTNESS, 0, 0);
                 }
                 FastLED.show();
             #endif
@@ -459,13 +593,14 @@ void InterfaceTask::updateHardware() {
     #endif
 
     #if SK_LEDS
+        uint8_t led_brightness = (uint8_t)CLAMP<int>(((uint32_t)(brightness >> 8) * SK_LED_MAX_BRIGHTNESS) / 255, 2, SK_LED_MAX_BRIGHTNESS);
         for (uint8_t i = 0; i < NUM_LEDS; i++) {
-            leds[i].setHSV(latest_config_.led_hue, 255 - 180*CLAMP(press_value_unit, (float)0, (float)1) - 75*pressed, brightness >> 8);
+            leds[i].setHSV(latest_config_.led_hue, 255 - 180*CLAMP(press_value_unit, (float)0, (float)1) - 75*pressed, 255);
 
-            // Gamma adjustment
-            leds[i].r = dim8_video(leds[i].r);
-            leds[i].g = dim8_video(leds[i].g);
-            leds[i].b = dim8_video(leds[i].b);
+            // Gamma adjustment at full 8-bit resolution, then scale way down
+            leds[i].r = scale8_video(dim8_video(leds[i].r), led_brightness);
+            leds[i].g = scale8_video(dim8_video(leds[i].g), led_brightness);
+            leds[i].b = scale8_video(dim8_video(leds[i].b), led_brightness);
         }
         FastLED.show();
     #endif

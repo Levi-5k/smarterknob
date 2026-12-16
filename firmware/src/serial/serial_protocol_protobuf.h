@@ -11,7 +11,7 @@
 
 class SerialProtocolProtobuf : public SerialProtocol {
     public:
-        SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback);
+        SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback, HapticCallback haptic_callback);
         ~SerialProtocolProtobuf(){};
         void log(const char* msg) override;
         void loop() override;
@@ -20,6 +20,7 @@ class SerialProtocolProtobuf : public SerialProtocol {
     private:
         Stream& stream_;
         ConfigCallback config_callback_;
+        HapticCallback haptic_callback_;
         
         PB_FromSmartKnob pb_tx_buffer_;
         PB_ToSmartknob pb_rx_buffer_;

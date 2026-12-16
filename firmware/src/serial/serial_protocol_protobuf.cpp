@@ -14,10 +14,11 @@ static SerialProtocolProtobuf* singleton_for_packet_serial = 0;
 static const uint16_t MIN_STATE_INTERVAL_MILLIS = 5;
 static const uint16_t PERIODIC_STATE_INTERVAL_MILLIS = 5000;
 
-SerialProtocolProtobuf::SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback) :
+SerialProtocolProtobuf::SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback, HapticCallback haptic_callback) :
         SerialProtocol(),
         stream_(stream),
         config_callback_(config_callback),
+        haptic_callback_(haptic_callback),
         packet_serial_() {
     packet_serial_.setStream(&stream);
 
@@ -75,6 +76,10 @@ void SerialProtocolProtobuf::loop() {
 }
 
 void SerialProtocolProtobuf::handlePacket(const uint8_t* buffer, size_t size) {
+    if (size == 0) {
+        // A bare delimiter is how a host leaves plaintext mode; it may be repeated before any packet
+        return;
+    }
     if (size <= 4) {
         // Too small, ignore bad packet
         log("Small packet");
@@ -130,6 +135,9 @@ void SerialProtocolProtobuf::handlePacket(const uint8_t* buffer, size_t size) {
         }
         case PB_ToSmartknob_request_state_tag:
             state_requested_ = true;
+            break;
+        case PB_ToSmartknob_play_haptic_tag:
+            haptic_callback_(pb_rx_buffer_.payload.play_haptic.press);
             break;
         default: {
             char buf[200];

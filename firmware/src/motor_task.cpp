@@ -71,7 +71,7 @@ MotorTask::~MotorTask() {}
 
 void MotorTask::run() {
 
-    driver.voltage_power_supply = 5;
+    driver.voltage_power_supply = SK_MOTOR_SUPPLY_VOLTS;
     driver.init();
 
     #if SENSOR_TLV

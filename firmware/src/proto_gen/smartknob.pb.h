@@ -117,13 +117,27 @@ typedef struct _PB_SmartKnobConfig {
  with more configurability in a future protocol version. */
     int16_t led_hue;
     /* *
- Simulated flywheel inertia strength. 0 disables inertia. */
+ Simulated flywheel inertia strength.
+
+ 0 disables inertia. Positive values enable coasting after a flick:
+ - With detent_strength_unit == 0: smooth flywheel mode.
+ - With detent_strength_unit > 0: hybrid MagSpeed ratchet-to-freespin mode. */
     float inertia_unit;
     /* *
- Rotation speed (rad/s) where detents fade out to 0. 0 disables velocity fading. */
+ Rotation speed (rad/s) where detents fade out completely to 0.
+
+ 0 disables velocity-based detent fading (full detent strength at all speeds).
+ Positive values smoothly fade detents from 100% at standstill down to 0% at
+ `detent_fade_speed_rad_per_sec` using the `detent_speed_curve` exponent. */
     float detent_fade_speed_rad_per_sec;
     /* *
- Exponent shaping how detents ramp in as rotation slows down (1.0 = linear, >1 = late soft catch, <1 = early catch). */
+ Shape exponent for the velocity-to-detent-strength curve:
+   detent_scale = (1 - clamp(|vel| / detent_fade_speed_rad_per_sec, 0, 1)) ^ detent_speed_curve
+
+ - 1.0: linear ramp as the knob slows down
+ - > 1.0 (e.g. 2.0-3.5): stays glassy-smooth until nearly stopped, then softly catches
+ - < 1.0 (e.g. 0.4-0.7): detents come on early and stay present until spun fast
+ If <= 0, defaults to 1.0. */
     float detent_speed_curve;
 } PB_SmartKnobConfig;
 
@@ -177,6 +191,12 @@ typedef struct _PB_RequestState {
     char dummy_field;
 } PB_RequestState;
 
+/* * Plays a one-off click through the motor, e.g. to acknowledge a button press on the host. */
+typedef struct _PB_PlayHaptic {
+    /* * true for the stronger "press" click, false for the softer "release" click. */
+    bool press;
+} PB_PlayHaptic;
+
 /* Message TO the Smartknob from the host */
 typedef struct _PB_ToSmartknob {
     uint8_t protocol_version;
@@ -185,6 +205,7 @@ typedef struct _PB_ToSmartknob {
     union {
         PB_RequestState request_state;
         PB_SmartKnobConfig smartknob_config;
+        PB_PlayHaptic play_haptic;
     } payload;
 } PB_ToSmartknob;
 
@@ -221,6 +242,7 @@ extern "C" {
 #define PB_SmartKnobState_init_default           {0, 0, false, PB_SmartKnobConfig_init_default, 0}
 #define PB_SmartKnobConfig_init_default          {0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, {0, 0, 0, 0, 0}, 0, 0, 0, 0, 0}
 #define PB_RequestState_init_default             {0}
+#define PB_PlayHaptic_init_default               {0}
 #define PB_PersistentConfiguration_init_default  {0, false, PB_MotorCalibration_init_default, false, PB_StrainCalibration_init_default}
 #define PB_MotorCalibration_init_default         {0, 0, 0, 0}
 #define PB_StrainCalibration_init_default        {0, 0}
@@ -231,6 +253,7 @@ extern "C" {
 #define PB_SmartKnobState_init_zero              {0, 0, false, PB_SmartKnobConfig_init_zero, 0}
 #define PB_SmartKnobConfig_init_zero             {0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, {0, 0, 0, 0, 0}, 0, 0, 0, 0, 0}
 #define PB_RequestState_init_zero                {0}
+#define PB_PlayHaptic_init_zero                  {0}
 #define PB_PersistentConfiguration_init_zero     {0, false, PB_MotorCalibration_init_zero, false, PB_StrainCalibration_init_zero}
 #define PB_MotorCalibration_init_zero            {0, 0, 0, 0}
 #define PB_StrainCalibration_init_zero           {0, 0}
@@ -262,10 +285,12 @@ extern "C" {
 #define PB_FromSmartKnob_ack_tag                 2
 #define PB_FromSmartKnob_log_tag                 3
 #define PB_FromSmartKnob_smartknob_state_tag     4
+#define PB_PlayHaptic_press_tag                  1
 #define PB_ToSmartknob_protocol_version_tag      1
 #define PB_ToSmartknob_nonce_tag                 2
 #define PB_ToSmartknob_request_state_tag         3
 #define PB_ToSmartknob_smartknob_config_tag      4
+#define PB_ToSmartknob_play_haptic_tag           5
 #define PB_MotorCalibration_calibrated_tag       1
 #define PB_MotorCalibration_zero_electrical_offset_tag 2
 #define PB_MotorCalibration_direction_cw_tag     3
@@ -292,11 +317,13 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload,smartknob_state,payload.smartknob_st
 X(a, STATIC,   SINGULAR, UINT32,   protocol_version,   1) \
 X(a, STATIC,   SINGULAR, UINT32,   nonce,             2) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload,request_state,payload.request_state),   3) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (payload,smartknob_config,payload.smartknob_config),   4)
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload,smartknob_config,payload.smartknob_config),   4) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload,play_haptic,payload.play_haptic),   5)
 #define PB_ToSmartknob_CALLBACK NULL
 #define PB_ToSmartknob_DEFAULT NULL
 #define PB_ToSmartknob_payload_request_state_MSGTYPE PB_RequestState
 #define PB_ToSmartknob_payload_smartknob_config_MSGTYPE PB_SmartKnobConfig
+#define PB_ToSmartknob_payload_play_haptic_MSGTYPE PB_PlayHaptic
 
 #define PB_Ack_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   nonce,             1)
@@ -332,8 +359,8 @@ X(a, STATIC,   REPEATED, INT32,    detent_positions,  11) \
 X(a, STATIC,   SINGULAR, FLOAT,    snap_point_bias,  12) \
 X(a, STATIC,   SINGULAR, INT32,    led_hue,          13) \
 X(a, STATIC,   SINGULAR, FLOAT,    inertia_unit,     14) \
-X(a, STATIC,   SINGULAR, FLOAT,    detent_fade_speed_rad_per_sec, 15) \
-X(a, STATIC,   SINGULAR, FLOAT,    detent_speed_curve, 16)
+X(a, STATIC,   SINGULAR, FLOAT,    detent_fade_speed_rad_per_sec,  15) \
+X(a, STATIC,   SINGULAR, FLOAT,    detent_speed_curve,  16)
 #define PB_SmartKnobConfig_CALLBACK NULL
 #define PB_SmartKnobConfig_DEFAULT NULL
 
@@ -341,6 +368,11 @@ X(a, STATIC,   SINGULAR, FLOAT,    detent_speed_curve, 16)
 
 #define PB_RequestState_CALLBACK NULL
 #define PB_RequestState_DEFAULT NULL
+
+#define PB_PlayHaptic_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, BOOL,     press,             1)
+#define PB_PlayHaptic_CALLBACK NULL
+#define PB_PlayHaptic_DEFAULT NULL
 
 #define PB_PersistentConfiguration_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   version,           1) \
@@ -372,6 +404,7 @@ extern const pb_msgdesc_t PB_Log_msg;
 extern const pb_msgdesc_t PB_SmartKnobState_msg;
 extern const pb_msgdesc_t PB_SmartKnobConfig_msg;
 extern const pb_msgdesc_t PB_RequestState_msg;
+extern const pb_msgdesc_t PB_PlayHaptic_msg;
 extern const pb_msgdesc_t PB_PersistentConfiguration_msg;
 extern const pb_msgdesc_t PB_MotorCalibration_msg;
 extern const pb_msgdesc_t PB_StrainCalibration_msg;
@@ -384,6 +417,7 @@ extern const pb_msgdesc_t PB_StrainCalibration_msg;
 #define PB_SmartKnobState_fields &PB_SmartKnobState_msg
 #define PB_SmartKnobConfig_fields &PB_SmartKnobConfig_msg
 #define PB_RequestState_fields &PB_RequestState_msg
+#define PB_PlayHaptic_fields &PB_PlayHaptic_msg
 #define PB_PersistentConfiguration_fields &PB_PersistentConfiguration_msg
 #define PB_MotorCalibration_fields &PB_MotorCalibration_msg
 #define PB_StrainCalibration_fields &PB_StrainCalibration_msg
@@ -394,11 +428,12 @@ extern const pb_msgdesc_t PB_StrainCalibration_msg;
 #define PB_Log_size                              258
 #define PB_MotorCalibration_size                 15
 #define PB_PersistentConfiguration_size          47
+#define PB_PlayHaptic_size                       2
 #define PB_RequestState_size                     0
-#define PB_SmartKnobConfig_size                  201
-#define PB_SmartKnobState_size                   223
+#define PB_SmartKnobConfig_size                  200
+#define PB_SmartKnobState_size                   222
 #define PB_StrainCalibration_size                22
-#define PB_ToSmartknob_size                      213
+#define PB_ToSmartknob_size                      212
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -26,6 +26,7 @@ message FromSmartKnob {
     oneof payload {
         RequestState request_state = 3;
         SmartKnobConfig smartknob_config = 4;
+        PlayHaptic play_haptic = 5;
     }
 }
 
@@ -230,6 +231,12 @@ message SmartKnobConfig {
 }
 
 message RequestState {}
+
+/** Plays a one-off click through the motor, e.g. to acknowledge a button press on the host. */
+message PlayHaptic {
+    /** true for the stronger "press" click, false for the softer "release" click. */
+    bool press = 1;
+}
 
 message PersistentConfiguration {
     uint32 version = 1;

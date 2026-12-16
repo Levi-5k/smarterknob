@@ -27,6 +27,9 @@ PB_BIND(PB_SmartKnobConfig, PB_SmartKnobConfig, AUTO)
 PB_BIND(PB_RequestState, PB_RequestState, AUTO)
 
 
+PB_BIND(PB_PlayHaptic, PB_PlayHaptic, AUTO)
+
+
 PB_BIND(PB_PersistentConfiguration, PB_PersistentConfiguration, AUTO)
 
 

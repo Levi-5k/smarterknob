@@ -326,6 +326,8 @@ InterfaceTask::InterfaceTask(const uint8_t task_core, MotorTask& motor_task, Dis
         }),
         proto_protocol_(stream_, [this] (PB_SmartKnobConfig& config) {
             applyConfig(config, true);
+        }, [this] (bool press) {
+            motor_task_.playHaptic(press);
         }) {
     #if SK_DISPLAY
         assert(display_task != nullptr);

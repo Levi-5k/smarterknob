@@ -61,7 +61,15 @@ class MotorTask : public Task<MotorTask> {
         // BLDC motor & driver instance
         BLDCMotor motor = BLDCMotor(1);
         char telemetry_buf_[160];
+    #if SK_DRIVER_3PWM
+        #if defined(PIN_DRIVER_EN) && PIN_DRIVER_EN >= 0
+        BLDCDriver3PWM driver = BLDCDriver3PWM(PIN_UH, PIN_VH, PIN_WH, PIN_DRIVER_EN);
+        #else
+        BLDCDriver3PWM driver = BLDCDriver3PWM(PIN_UH, PIN_VH, PIN_WH);
+        #endif
+    #else
         BLDCDriver6PWM driver = BLDCDriver6PWM(PIN_UH, PIN_UL, PIN_VH, PIN_VL, PIN_WH, PIN_WL);
+    #endif
 
         void publish(const PB_SmartKnobState& state);
         void calibrate();

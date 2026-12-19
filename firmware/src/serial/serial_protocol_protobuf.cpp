@@ -1,4 +1,5 @@
 #include <PacketSerial.h>
+#include <Update.h>
 
 #include "../proto_gen/smartknob.pb.h"
 
@@ -13,12 +14,17 @@ static SerialProtocolProtobuf* singleton_for_packet_serial = 0;
 
 static const uint16_t MIN_STATE_INTERVAL_MILLIS = 5;
 static const uint16_t PERIODIC_STATE_INTERVAL_MILLIS = 5000;
+static const uint32_t FIRMWARE_TIMEOUT_MILLIS = 15000;
+// The result is repeated for this long before restarting, so the host cannot miss it
+static const uint32_t FIRMWARE_RESTART_DELAY_MILLIS = 2000;
+static const uint32_t FIRMWARE_RESULT_INTERVAL_MILLIS = 200;
 
-SerialProtocolProtobuf::SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback, HapticCallback haptic_callback) :
+SerialProtocolProtobuf::SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback, HapticCallback haptic_callback, FirmwareStartCallback firmware_start_callback) :
         SerialProtocol(),
         stream_(stream),
         config_callback_(config_callback),
         haptic_callback_(haptic_callback),
+        firmware_start_callback_(firmware_start_callback),
         packet_serial_() {
     packet_serial_.setStream(&stream);
 
@@ -52,10 +58,39 @@ void SerialProtocolProtobuf::log(const char* msg) {
     sendPbTxBuffer();
 }
 
+void SerialProtocolProtobuf::sendFirmwareStatus() {
+    pb_tx_buffer_ = {};
+    pb_tx_buffer_.which_payload = PB_FromSmartKnob_firmware_status_tag;
+    pb_tx_buffer_.payload.firmware_status.offset = firmware_received_;
+    pb_tx_buffer_.payload.firmware_status.failed = firmware_finished_ ? !firmware_ok_ : !firmware_active_;
+    pb_tx_buffer_.payload.firmware_status.done = firmware_finished_ && firmware_ok_;
+    sendPbTxBuffer();
+    firmware_status_millis_ = millis();
+}
+
+// The motor stays off once an update has started, so every outcome ends in a restart
+void SerialProtocolProtobuf::finishFirmware(bool ok) {
+    firmware_finished_ = true;
+    firmware_ok_ = ok;
+    firmware_last_millis_ = millis();
+    sendFirmwareStatus();
+}
+
 void SerialProtocolProtobuf::loop() {
     do {
         packet_serial_.update();
     } while (stream_.available());
+
+    if (firmware_finished_) {
+        if (millis() - firmware_last_millis_ > FIRMWARE_RESTART_DELAY_MILLIS) {
+            ESP.restart();
+        }
+        if (millis() - firmware_status_millis_ > FIRMWARE_RESULT_INTERVAL_MILLIS) {
+            sendFirmwareStatus();
+        }
+    } else if (firmware_active_ && millis() - firmware_last_millis_ > FIRMWARE_TIMEOUT_MILLIS) {
+        finishFirmware(false);
+    }
 
     // Rate limit state change transmissions
     bool state_changed = !state_eq(latest_state_, last_sent_state_) && millis() - last_sent_state_millis_ >= MIN_STATE_INTERVAL_MILLIS;
@@ -138,6 +173,55 @@ void SerialProtocolProtobuf::handlePacket(const uint8_t* buffer, size_t size) {
             break;
         case PB_ToSmartknob_play_haptic_tag:
             haptic_callback_(pb_rx_buffer_.payload.play_haptic.press);
+            break;
+        case PB_ToSmartknob_firmware_begin_tag: {
+            if (firmware_finished_) {
+                sendFirmwareStatus();
+                break;
+            }
+            if (firmware_active_) {
+                Update.abort();
+            } else {
+                firmware_start_callback_();
+            }
+            firmware_active_ = true;
+            firmware_size_ = pb_rx_buffer_.payload.firmware_begin.size;
+            firmware_received_ = 0;
+            firmware_last_millis_ = millis();
+            if (!Update.begin(firmware_size_)) {
+                finishFirmware(false);
+                break;
+            }
+            sendFirmwareStatus();
+            break;
+        }
+        case PB_ToSmartknob_firmware_chunk_tag: {
+            // Without an update in progress, or after one has ended, this reports that state
+            if (!firmware_active_ || firmware_finished_) {
+                sendFirmwareStatus();
+                break;
+            }
+            PB_FirmwareChunk& chunk = pb_rx_buffer_.payload.firmware_chunk;
+            firmware_last_millis_ = millis();
+            // A repeat of a piece already written is only answered, so the host can resynchronise
+            if (chunk.offset == firmware_received_) {
+                if (chunk.data.size > firmware_size_ - firmware_received_
+                        || Update.write(chunk.data.bytes, chunk.data.size) != chunk.data.size) {
+                    finishFirmware(false);
+                    break;
+                }
+                firmware_received_ += chunk.data.size;
+            }
+            sendFirmwareStatus();
+            break;
+        }
+        case PB_ToSmartknob_firmware_end_tag:
+            if (!firmware_active_ || firmware_finished_) {
+                sendFirmwareStatus();
+                break;
+            }
+            // Update.end() checks the image before making it the boot image
+            finishFirmware(firmware_received_ == firmware_size_ && Update.end());
             break;
         default: {
             char buf[200];

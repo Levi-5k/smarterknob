@@ -31,7 +31,9 @@ static const float INERTIA_KICK_DETENT_RAD_PER_SEC = 5.5f;
 static const float INERTIA_STOP_RAD_PER_SEC = 0.7f;
 static const float DEFAULT_DETENT_FADE_RAD_PER_SEC = 6.5f;
 static const float DEFAULT_DETENT_SPEED_CURVE = 2.0f;
-static const float INERTIA_MAX_RAD_PER_SEC = 40.0f;
+// Highest speed the feedforward below can ask for inside a 3V limit
+static const float INERTIA_MAX_RAD_PER_SEC = 70.0f;
+static const float RUNAWAY_RAD_PER_SEC = 1.5f * INERTIA_MAX_RAD_PER_SEC;
 // Must stay below the motor's real back-EMF so the drive alone can never outrun the flywheel
 static const float INERTIA_BEMF_V_PER_RAD_S = 0.04f;
 static const float INERTIA_COULOMB_VOLTS = 0.08f;
@@ -40,6 +42,8 @@ static const float INERTIA_FOLLOW_V_PER_RAD_S = 0.04f;
 static const uint32_t INERTIA_GRAB_DETECT_MILLIS = 25;
 static const uint32_t INERTIA_BOOST_DETECT_MILLIS = 40;
 static const uint32_t ENDSTOP_REARM_LOCKOUT_MILLIS = 80;
+// Slower than any rebound that could reach a kick speed
+static const float ENDSTOP_IMPACT_RAD_PER_SEC = 1.5f;
 static const uint32_t ENDSTOP_STEP_DEBOUNCE_MS = 40;
 static const float MAX_STABLE_SPRING_P = 65.0f; // Nyquist-safe ceiling on 5V gimbal motor without phase-lag limit cycles
 
@@ -69,14 +73,52 @@ MotorTask::~MotorTask() {}
     MagneticSensorSPI encoder = MagneticSensorSPI(MAQ430_SPI, PIN_MAQ_SS);
 #endif
 
+#if MT6701_I2C
+[[noreturn]] static void stopMotorForEncoderFault() {
+    digitalWrite(PIN_DRIVER_EN, LOW);
+    digitalWrite(PIN_DRIVER_SLEEP, LOW);
+    digitalWrite(PIN_DRIVER_RESET, LOW);
+    Serial.println("MT6701 I2C fault: motor driver disabled; reboot required");
+    for (;;) {
+        delay(1000);
+    }
+}
+#endif
+
 void MotorTask::run() {
+
+    #ifdef PIN_MOTOR_VSENSE
+    pinMode(PIN_MOTOR_VSENSE, INPUT);
+    #endif
+    #ifdef PIN_DRIVER_SLEEP
+    pinMode(PIN_DRIVER_SLEEP, OUTPUT);
+    digitalWrite(PIN_DRIVER_SLEEP, LOW);
+    #endif
+    #ifdef PIN_DRIVER_RESET
+    pinMode(PIN_DRIVER_RESET, OUTPUT);
+    digitalWrite(PIN_DRIVER_RESET, LOW);
+    #endif
+    #if MT6701_I2C
+    pinMode(PIN_DRIVER_EN, OUTPUT);
+    digitalWrite(PIN_DRIVER_EN, LOW);
+    encoder.init(stopMotorForEncoderFault);
+    Serial.println("MT6701 I2C angle read OK");
+    #endif
 
     driver.voltage_power_supply = SK_MOTOR_SUPPLY_VOLTS;
     driver.init();
 
+    #ifdef PIN_DRIVER_SLEEP
+    digitalWrite(PIN_DRIVER_SLEEP, HIGH);
+    delay(10);
+    #endif
+    #ifdef PIN_DRIVER_RESET
+    digitalWrite(PIN_DRIVER_RESET, HIGH);
+    #endif
+
     #if SENSOR_TLV
     encoder.init(&Wire, false);
-    #elif SENSOR_MT6701
+    #elif SENSOR_MT6701 && !MT6701_I2C
     encoder.init();
     #elif SENSOR_MAQ430
     SPIClass* spi = new SPIClass(HSPI);
@@ -151,6 +193,7 @@ void MotorTask::run() {
     uint32_t grab_detect_start_ms = 0;
     uint32_t boost_detect_start_ms = 0;
     uint32_t last_oob_ms = 0;
+    uint32_t last_endstop_impact_ms = 0;
     uint32_t last_coast_stop_ms = 0;
 
     float vib_ang_fast = current_detent_center;
@@ -184,6 +227,7 @@ void MotorTask::run() {
                     grab_detect_start_ms = 0;
                     boost_detect_start_ms = 0;
                     last_oob_ms = 0;
+                    last_endstop_impact_ms = 0;
                     last_coast_stop_ms = 0;
                     calibrate();
                     last_loop_us = micros();
@@ -238,6 +282,7 @@ void MotorTask::run() {
                         grab_detect_start_ms = 0;
                         boost_detect_start_ms = 0;
                         last_oob_ms = 0;
+                        last_endstop_impact_ms = 0;
                         last_coast_stop_ms = 0;
                         vib_level = 0.0f;
                         vib_prev_osc_sign = 0;
@@ -343,6 +388,13 @@ void MotorTask::run() {
                     snprintf(buf_, sizeof(buf_), "Telemetry: %s", telemetry_enabled ? "ON" : "OFF");
                     log(buf_);
                     break;
+                }
+                case CommandType::SUSPEND: {
+                    // Flash writes stall this core, which would freeze the PWM outputs and fail encoder reads
+                    motor.disable();
+                    for (;;) {
+                        xQueueReceive(queue_, &command, portMAX_DELAY);
+                    }
                 }
             }
         }
@@ -492,6 +544,21 @@ void MotorTask::run() {
 
         // Virtual flywheel inertia update (supports both smooth flywheel and hybrid MagSpeed ratchet-to-freespin)
         float inertia_torque = 0.0f;
+        const float kick_velocity = has_detents
+            ? (config.detent_fade_speed_rad_per_sec > 0.0f ? fmaxf(2.5f, config.detent_fade_speed_rad_per_sec * 0.7f) : INERTIA_KICK_DETENT_RAD_PER_SEC)
+            : INERTIA_KICK_SMOOTH_RAD_PER_SEC;
+        // Only running into an endstop starts the lockout; a knob resting on one, or pressed into it, can be flicked away at once
+        if (out_of_bounds && (virtual_velocity != 0.0f
+                || (angle_to_detent_center * velocity_lpf > 0.0f && fabsf(velocity_lpf) > ENDSTOP_IMPACT_RAD_PER_SEC))) {
+            last_endstop_impact_ms = now_ms;
+        }
+        const bool oob_lockout_expired = (last_endstop_impact_ms == 0) || (now_ms - last_endstop_impact_ms > ENDSTOP_REARM_LOCKOUT_MILLIS);
+        const bool settle_lockout_expired = (last_coast_stop_ms == 0) || (now_ms - last_coast_stop_ms > 100);
+        if (config.inertia_unit > 0.0f && oob_lockout_expired && settle_lockout_expired
+                && fabsf(velocity_lpf) < fminf(1.5f, kick_velocity * 0.4f)) {
+            inertia_rearm_ready = true;
+        }
+
         if (config.inertia_unit <= 0.0f || out_of_bounds) {
             if (out_of_bounds) {
                 last_oob_ms = now_ms;
@@ -511,16 +578,6 @@ void MotorTask::run() {
                 inertia_hand_driven = false;
             }
         } else {
-            const float kick_velocity = has_detents
-                ? (config.detent_fade_speed_rad_per_sec > 0.0f ? fmaxf(2.5f, config.detent_fade_speed_rad_per_sec * 0.7f) : INERTIA_KICK_DETENT_RAD_PER_SEC)
-                : INERTIA_KICK_SMOOTH_RAD_PER_SEC;
-            const bool oob_lockout_expired = (last_oob_ms == 0) || (now_ms - last_oob_ms > ENDSTOP_REARM_LOCKOUT_MILLIS);
-            const bool settle_lockout_expired = (last_coast_stop_ms == 0) || (now_ms - last_coast_stop_ms > 100);
-
-            if (oob_lockout_expired && settle_lockout_expired && fabsf(velocity_lpf) < fminf(1.5f, kick_velocity * 0.4f)) {
-                inertia_rearm_ready = true;
-            }
-
             // If coasting and rotor reverses (caught by a strong coarse detent ridge or hand), kill coasting immediately
             // instead of bouncing off the ridge and relaunching in reverse!
             if (virtual_velocity != 0.0f && !inertia_hand_driven && (velocity_lpf * virtual_velocity < -0.15f)) {
@@ -659,7 +716,7 @@ void MotorTask::run() {
 
         float applied_torque = 0.0f;
         float detent_torque = 0.0f;
-        if (fabsf(windowed_velocity) > 60) {
+        if (fabsf(windowed_velocity) > RUNAWAY_RAD_PER_SEC) {
             // Don't apply torque if velocity is too high (helps avoid positive feedback loop/runaway)
             virtual_velocity = 0.0f;
             motor.move(0);
@@ -741,6 +798,16 @@ void MotorTask::setConfig(const PB_SmartKnobConfig& config) {
     xQueueSend(queue_, &command, portMAX_DELAY);
 }
 
+
+void MotorTask::suspend() {
+    Command command = {
+        .command_type = CommandType::SUSPEND,
+        .data = {
+            .unused = 0,
+        }
+    };
+    xQueueSend(queue_, &command, portMAX_DELAY);
+}
 
 void MotorTask::toggleTelemetry() {
     Command command = {

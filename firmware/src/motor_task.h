@@ -16,6 +16,7 @@ enum class CommandType {
     HAPTIC,
     TOGGLE_INVERT,
     TOGGLE_TELEMETRY,
+    SUSPEND,
 };
 
 struct HapticData {
@@ -44,6 +45,8 @@ class MotorTask : public Task<MotorTask> {
         void runCalibration();
         void toggleTelemetry();
         void toggleInvertRotation();
+        // Turns the driver off and stops the control loop until the next restart
+        void suspend();
 
         void addListener(QueueHandle_t queue);
         void setLogger(Logger* logger);

@@ -11,7 +11,7 @@
 
 class SerialProtocolProtobuf : public SerialProtocol {
     public:
-        SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback, HapticCallback haptic_callback);
+        SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback, HapticCallback haptic_callback, FirmwareStartCallback firmware_start_callback);
         ~SerialProtocolProtobuf(){};
         void log(const char* msg) override;
         void loop() override;
@@ -21,6 +21,7 @@ class SerialProtocolProtobuf : public SerialProtocol {
         Stream& stream_;
         ConfigCallback config_callback_;
         HapticCallback haptic_callback_;
+        FirmwareStartCallback firmware_start_callback_;
         
         PB_FromSmartKnob pb_tx_buffer_;
         PB_ToSmartknob pb_rx_buffer_;
@@ -37,7 +38,17 @@ class SerialProtocolProtobuf : public SerialProtocol {
 
         bool state_requested_;
 
+        bool firmware_active_ = false;
+        bool firmware_finished_ = false;
+        bool firmware_ok_ = false;
+        uint32_t firmware_size_ = 0;
+        uint32_t firmware_received_ = 0;
+        uint32_t firmware_last_millis_ = 0;
+        uint32_t firmware_status_millis_ = 0;
+
         void sendPbTxBuffer();
         void handlePacket(const uint8_t* buffer, size_t size);
         void ack(uint32_t nonce);
+        void sendFirmwareStatus();
+        void finishFirmware(bool ok);
 };

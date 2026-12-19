@@ -13,6 +13,7 @@ message FromSmartKnob {
         Ack ack = 2;
         Log log = 3;
         SmartKnobState smartknob_state = 4;
+        FirmwareStatus firmware_status = 5;
     }
 }
 
@@ -27,6 +28,9 @@ message FromSmartKnob {
         RequestState request_state = 3;
         SmartKnobConfig smartknob_config = 4;
         PlayHaptic play_haptic = 5;
+        FirmwareBegin firmware_begin = 6;
+        FirmwareChunk firmware_chunk = 7;
+        FirmwareEnd firmware_end = 8;
     }
 }
 
@@ -236,6 +240,36 @@ message RequestState {}
 message PlayHaptic {
     /** true for the stronger "press" click, false for the softer "release" click. */
     bool press = 1;
+}
+
+/**
+ * Starts a firmware update sent over this link. The knob stops its motor and answers this
+ * and every later firmware message with a FirmwareStatus. An update that fails, or goes
+ * quiet for 15 seconds, ends with the knob restarting into the firmware it was running.
+ * Once an update has ended either way, the knob repeats the final FirmwareStatus for two
+ * seconds and then restarts.
+ */
+message FirmwareBegin {
+    /** Size of the application image in bytes. */
+    uint32 size = 1;
+}
+
+/** The next piece of the image. A piece whose offset is not FirmwareStatus.offset is ignored. */
+message FirmwareChunk {
+    uint32 offset = 1;
+    bytes data = 2 [(nanopb).max_size = 160];
+}
+
+/** Sent after the last piece: the knob verifies the image, boots from it and restarts. */
+message FirmwareEnd {}
+
+message FirmwareStatus {
+    /** Bytes of the image written so far, which is the offset the next FirmwareChunk must carry. */
+    uint32 offset = 1;
+    /** The update was abandoned and the knob is restarting into its previous firmware. */
+    bool failed = 2;
+    /** The image was verified and the knob is restarting into it. */
+    bool done = 3;
 }
 
 message PersistentConfiguration {

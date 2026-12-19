@@ -317,7 +317,7 @@ static PB_SmartKnobConfig configs[] = {
 };
 
 InterfaceTask::InterfaceTask(const uint8_t task_core, MotorTask& motor_task, DisplayTask* display_task) : 
-        Task("Interface", 3400, 1, task_core),
+        Task("Interface", 4800, 1, task_core),
         stream_(),
         motor_task_(motor_task),
         display_task_(display_task),
@@ -328,6 +328,8 @@ InterfaceTask::InterfaceTask(const uint8_t task_core, MotorTask& motor_task, Dis
             applyConfig(config, true);
         }, [this] (bool press) {
             motor_task_.playHaptic(press);
+        }, [this] () {
+            motor_task_.suspend();
         }) {
     #if SK_DISPLAY
         assert(display_task != nullptr);

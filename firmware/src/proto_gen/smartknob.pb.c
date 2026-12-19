@@ -30,6 +30,18 @@ PB_BIND(PB_RequestState, PB_RequestState, AUTO)
 PB_BIND(PB_PlayHaptic, PB_PlayHaptic, AUTO)
 
 
+PB_BIND(PB_FirmwareBegin, PB_FirmwareBegin, AUTO)
+
+
+PB_BIND(PB_FirmwareChunk, PB_FirmwareChunk, AUTO)
+
+
+PB_BIND(PB_FirmwareEnd, PB_FirmwareEnd, AUTO)
+
+
+PB_BIND(PB_FirmwareStatus, PB_FirmwareStatus, AUTO)
+
+
 PB_BIND(PB_PersistentConfiguration, PB_PersistentConfiguration, AUTO)
 
 

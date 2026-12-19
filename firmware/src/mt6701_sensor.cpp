@@ -1,11 +1,15 @@
 #include "mt6701_sensor.h"
 #include "driver/spi_master.h"
+#if MT6701_I2C
+#include <Wire.h>
+#endif
 
 static const float ALPHA_MIN = 0.08f; // Heavy smoothing at standstill to reject sub-LSB jitter
 static const float ALPHA_MAX = 0.75f; // Near-zero phase lag when moving so stiff detents/endstops never oscillate
 static const float ALPHA_DELTA_SCALE = 320.0f; // Full bandwidth reached by ~0.18 deg/sample (~5 rad/s at 5 kHz)
 
 
+#if SENSOR_MT6701 && !MT6701_I2C
 static uint8_t tableCRC6[64] = {
  0x00, 0x03, 0x06, 0x05, 0x0C, 0x0F, 0x0A, 0x09,
  0x18, 0x1B, 0x1E, 0x1D, 0x14, 0x17, 0x12, 0x11,
@@ -34,12 +38,23 @@ static uint8_t CRC6_43_18bit (uint32_t w_InputData)
  b_CRC = tableCRC6[b_Index];
 
  return b_CRC;
-} 
+}
+#endif
 
 #if SENSOR_MT6701
 
 MT6701Sensor::MT6701Sensor() {}
 
+#if MT6701_I2C
+void MT6701Sensor::init(void (*onFault)()) {
+  on_fault_ = onFault;
+  if (!Wire.begin(PIN_MT_SDA, PIN_MT_SCL, 400000)) {
+    on_fault_();
+  }
+  Wire.setTimeOut(2);
+  getSensorAngle();
+}
+#else
 void MT6701Sensor::init() {
 
     pinMode(PIN_MT_CSN, OUTPUT);
@@ -93,11 +108,25 @@ void MT6701Sensor::init() {
   spi_transaction_.tx_buffer = NULL;
   spi_transaction_.rx_buffer = NULL;
 }
+#endif
 
 float MT6701Sensor::getSensorAngle() {
     uint32_t now = micros();
-    if (now - last_update_ > 80) {
-      
+    if (!initialized_ || now - last_update_ > 80) {
+      #if MT6701_I2C
+      constexpr uint8_t address = 0x06;
+      Wire.beginTransmission(address);
+      Wire.write(0x03);
+      if (Wire.endTransmission(false) != 0 ||
+          Wire.requestFrom(address, static_cast<uint8_t>(2)) != 2) {
+        on_fault_();
+        return 0;
+      }
+      const unsigned high = Wire.read();
+      const unsigned low = Wire.read();
+      const uint32_t angle_spi = (high << 6) | (low >> 2);
+      {
+      #else
       esp_err_t ret=spi_device_polling_transmit(spi_device_, &spi_transaction_);
       assert(ret==ESP_OK);
 
@@ -115,6 +144,7 @@ float MT6701Sensor::getSensorAngle() {
       uint8_t calculated_crc = CRC6_43_18bit(spi_32 >> 6);
       
       if (received_crc == calculated_crc) {
+      #endif
         float new_angle = (float)angle_spi * 2 * PI / 16384;
         float new_x = cosf(new_angle);
         float new_y = sinf(new_angle);
@@ -134,13 +164,16 @@ float MT6701Sensor::getSensorAngle() {
           x_ *= norm_inv;
           y_ *= norm_inv;
         }
-      } else {
+      }
+      #if !MT6701_I2C
+      else {
         error_ = {
           .error = true,
           .received_crc = received_crc,
           .calculated_crc = calculated_crc,
         };
       }
+      #endif
 
       last_update_ = now;
     }

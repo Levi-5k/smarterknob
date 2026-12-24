@@ -19,11 +19,13 @@ static const uint32_t FIRMWARE_TIMEOUT_MILLIS = 15000;
 static const uint32_t FIRMWARE_RESTART_DELAY_MILLIS = 2000;
 static const uint32_t FIRMWARE_RESULT_INTERVAL_MILLIS = 200;
 
-SerialProtocolProtobuf::SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback, HapticCallback haptic_callback, FirmwareStartCallback firmware_start_callback) :
+SerialProtocolProtobuf::SerialProtocolProtobuf(Stream& stream, ConfigCallback config_callback, HapticCallback haptic_callback, FollowCallback follow_callback, BenchCallback bench_callback, FirmwareStartCallback firmware_start_callback) :
         SerialProtocol(),
         stream_(stream),
         config_callback_(config_callback),
         haptic_callback_(haptic_callback),
+        follow_callback_(follow_callback),
+        bench_callback_(bench_callback),
         firmware_start_callback_(firmware_start_callback),
         packet_serial_() {
     packet_serial_.setStream(&stream);
@@ -173,6 +175,12 @@ void SerialProtocolProtobuf::handlePacket(const uint8_t* buffer, size_t size) {
             break;
         case PB_ToSmartknob_play_haptic_tag:
             haptic_callback_(pb_rx_buffer_.payload.play_haptic.press);
+            break;
+        case PB_ToSmartknob_follow_tag:
+            follow_callback_(pb_rx_buffer_.payload.follow);
+            break;
+        case PB_ToSmartknob_bench_tag:
+            bench_callback_(pb_rx_buffer_.payload.bench);
             break;
         case PB_ToSmartknob_firmware_begin_tag: {
             if (firmware_finished_) {

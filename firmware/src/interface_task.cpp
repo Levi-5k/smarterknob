@@ -328,6 +328,10 @@ InterfaceTask::InterfaceTask(const uint8_t task_core, MotorTask& motor_task, Dis
             applyConfig(config, true);
         }, [this] (bool press) {
             motor_task_.playHaptic(press);
+        }, [this] (const PB_Follow& follow) {
+            motor_task_.follow(follow);
+        }, [this] (const PB_Bench& bench) {
+            motor_task_.bench(bench);
         }, [this] () {
             motor_task_.suspend();
         }) {

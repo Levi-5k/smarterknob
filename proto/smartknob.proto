@@ -31,6 +31,8 @@ message FromSmartKnob {
         FirmwareBegin firmware_begin = 6;
         FirmwareChunk firmware_chunk = 7;
         FirmwareEnd firmware_end = 8;
+        Follow follow = 9;
+        Bench bench = 10;
     }
 }
 
@@ -81,6 +83,15 @@ message SmartKnobState {
      * itself. Is this overkill? Probably, let's revisit in future protocol versions.
      */
     uint32 press_nonce = 4 [(nanopb).int_size = IS_8];
+
+    /**
+     * Changes each time a hand turns the knob while it is following (see Follow). The position in
+     * this State is then where the hand has put the knob, and the host should take it from there.
+     */
+    uint32 follow_hand_nonce = 5 [(nanopb).int_size = IS_8];
+
+    /** True while the knob is following. */
+    bool following = 6;
 }
 
 
@@ -240,6 +251,43 @@ message RequestState {}
 message PlayHaptic {
     /** true for the stronger "press" click, false for the softer "release" click. */
     bool press = 1;
+}
+
+/**
+ * Has the motor carry the knob along a moving position of the config in effect, so the knob can
+ * track something that moves by itself, such as a playhead. One message is enough: the knob keeps
+ * the position moving at positions_per_second until it reaches a bound, and a later Follow only
+ * corrects it. Only bounded configs can be followed.
+ *
+ * A hand that turns the knob moves the position with it: once the shaft has travelled 1.5 degrees
+ * away from where the motor is taking it, the position is wherever the knob is, State's
+ * follow_hand_nonce changes, and the knob waits there until the next Follow sets it going again.
+ * A knob that is merely held still is pressed gently and catches up when let go. Following ends
+ * on cancel or on a config that changes the mode or position.
+ */
+message Follow {
+    /** Position to be at now, in the units of State's current_position plus sub_position_unit. */
+    float position = 1;
+
+    /** How fast that position moves from now on. */
+    float positions_per_second = 2;
+
+    /** Stop following now. The other fields are ignored. */
+    bool cancel = 3;
+}
+
+/**
+ * Bench work on the motor, for measuring and tuning it with nobody at the knob. Results come
+ * back as Log messages that start with "bench".
+ *
+ * test 0 sets the follow tuning: values are the fields of FollowTuning in motor_task.cpp, in order.
+ * test 1 measures friction with the motor driven open loop: values[0] is the highest voltage.
+ * test 2 records the next follow: values[0] seconds after it starts, one sample every values[1]
+ * control loops, 256 samples of shaft error, drive voltage and speed.
+ */
+message Bench {
+    uint32 test = 1 [(nanopb).int_size = IS_8];
+    repeated float values = 2 [(nanopb).max_count = 12];
 }
 
 /**

@@ -1,6 +1,7 @@
 #include <SimpleFOC.h>
 
 #include "motor_task.h"
+#include "follow.h"
 #if SENSOR_MT6701
 #include "mt6701_sensor.h"
 #elif SENSOR_TLV
@@ -46,6 +47,35 @@ static const uint32_t ENDSTOP_REARM_LOCKOUT_MILLIS = 80;
 static const float ENDSTOP_IMPACT_RAD_PER_SEC = 1.5f;
 static const uint32_t ENDSTOP_STEP_DEBOUNCE_MS = 40;
 static const float MAX_STABLE_SPRING_P = 65.0f; // Nyquist-safe ceiling on 5V gimbal motor without phase-lag limit cycles
+
+// What drives the knob along while following. Bench test 0 overwrites these, in this order, at run time
+struct FollowTuning {
+    // Spring toward the commanded position, as the strength of a wide detent. Softer, the motor's cogging
+    // overpowers it at slow speeds and the shaft leaps; stiffer, the loop's delay makes it ring at 105 Hz
+    float strength = 3.5f;
+    // Volts per rad/s of change in the error. More than about 0.1 is unstable
+    float derivative = 0.06f;
+    // Volts per radian of error per second, the most it may build up, and the most error it counts.
+    // Friction and cogging take 0.2 to 0.7 V; this carries them so the spring only has to steer
+    float integral = 1000.0f;
+    float integral_max = 0.6f;
+    float integral_reach = 0.004f;
+    // How many times faster the integral lets go than it builds, once it pushes the shaft away from the command
+    float integral_release = 5.0f;
+    float max_lead = 0.045f;
+    float hand = 0.004f;
+    float hand_fine = 0.004f;
+    float hand_swing = 0.004f;
+};
+static const size_t FOLLOW_TUNING_COUNT = sizeof(FollowTuning) / sizeof(float);
+// A command slower than this is standing still, and the integral lets go
+static const float FOLLOW_MOVING_RAD_PER_SEC = 0.005f;
+static const float FOLLOW_INTEGRAL_FADE_SECONDS = 0.05f;
+static const uint32_t FOLLOW_REPORT_MILLIS = 1000;
+// Shaft error in 0.1 mrad, drive in mV, speed in 0.01 rad/s
+static const size_t FOLLOW_TRACE_SAMPLES = 256;
+static const size_t FOLLOW_TRACE_PER_LINE = 16;
+static int16_t follow_trace[FOLLOW_TRACE_SAMPLES][3];
 
 // Passive micro-vibration detection (reduces spring gain + widens deadzone when buzzing; never injects delayed velocity)
 static const float VIB_BARELY_MOVING_RAD_PER_SEC = 1.2f;
@@ -174,6 +204,39 @@ void MotorTask::run() {
     };
     int32_t current_position = 0;
     float latest_sub_position_unit = 0;
+    FollowTrack follow_track;
+    FollowTuning follow_tuning;
+    float follow_integral = 0;
+    uint8_t follow_integral_nonce = 0;
+    float follow_last_error = 0;
+    // A trace waits out its delay once following starts, fills, then goes out a line at a time
+    bool trace_armed = false;
+    float trace_wait_seconds = 0;
+    float trace_seconds = 0;
+    uint32_t trace_every = 1;
+    uint32_t trace_skipped = 0;
+    size_t trace_count = 0;
+    size_t trace_sent = 0;
+    uint32_t trace_sent_ms = 0;
+    // How well the knob followed over the last report period
+    uint32_t follow_report_ms = 0;
+    uint32_t follow_loops = 0;
+    uint32_t follow_held_loops = 0;
+    float follow_error_sum = 0;
+    float follow_error_max = 0;
+    float follow_torque_sum = 0;
+    float follow_vib_max = 0;
+    // Slowest and fastest 20 ms of it
+    float follow_speed_min = 0;
+    float follow_speed_max = 0;
+    uint32_t follow_window_ms = 0;
+    float follow_window_position = 0;
+    uint8_t follow_reported_nonce = 0;
+    float follow_reported_position = 0;
+    // The same over the whole time the knob has been following
+    uint32_t follow_run_seconds = 0;
+    uint32_t follow_run_hands = 0;
+    float follow_run_vib_sum = 0;
 
     float idle_check_velocity_ewma = 0;
     uint32_t last_idle_start = 0;
@@ -229,6 +292,7 @@ void MotorTask::run() {
                     last_oob_ms = 0;
                     last_endstop_impact_ms = 0;
                     last_coast_stop_ms = 0;
+                    follow_track.cancel();
                     calibrate();
                     last_loop_us = micros();
                     last_vel_sample_us = last_loop_us;
@@ -286,6 +350,7 @@ void MotorTask::run() {
                         last_coast_stop_ms = 0;
                         vib_level = 0.0f;
                         vib_prev_osc_sign = 0;
+                        follow_track.cancel();
                     }
 
                     // Change haptic input mode
@@ -356,9 +421,58 @@ void MotorTask::run() {
                     consecutive_detent_steps = 0;
                     break;
                 }
+                case CommandType::FOLLOW: {
+                    if (command.data.follow.cancel) {
+                        follow_track.cancel();
+                    } else {
+                        follow_track.set(command.data.follow.position, command.data.follow.positions_per_second,
+                            current_position + latest_sub_position_unit);
+                    }
+                    break;
+                }
+                case CommandType::BENCH: {
+                    const PB_Bench& bench = command.data.bench;
+                    if (bench.test == 0) {
+                        float* fields = reinterpret_cast<float*>(&follow_tuning);
+                        for (size_t i = 0; i < bench.values_count && i < FOLLOW_TUNING_COUNT; i++) {
+                            fields[i] = bench.values[i];
+                        }
+                        follow_track.max_lead_rad = follow_tuning.max_lead;
+                        follow_track.hand_rad = follow_tuning.hand;
+                        follow_track.hand_fine_rad = follow_tuning.hand_fine;
+                        follow_track.hand_swing_seconds = follow_tuning.hand_swing;
+                        snprintf(report_buf_, sizeof(report_buf_), "bench tune %.2f %.3f %.0f %.2f %.4f %.1f %.3f %.4f %.4f %.4f",
+                            follow_tuning.strength, follow_tuning.derivative, follow_tuning.integral, follow_tuning.integral_max,
+                            follow_tuning.integral_reach, follow_tuning.integral_release, follow_tuning.max_lead,
+                            follow_tuning.hand, follow_tuning.hand_fine, follow_tuning.hand_swing);
+                        log(report_buf_);
+                    } else if (bench.test == 1) {
+                        follow_track.cancel();
+                        virtual_velocity = 0.0f;
+                        benchFriction(bench.values_count > 0 ? bench.values[0] : 1.0f);
+                        // The shaft is somewhere else now; the position it had stays, at the new angle
+                        last_loop_us = micros();
+                        last_vel_sample_us = last_loop_us;
+                        prev_vel_angle = rotation_sign * motor.shaftAngle();
+                        prev_travel_angle = prev_vel_angle;
+                        vib_ang_fast = prev_vel_angle;
+                        vib_ang_slow = prev_vel_angle;
+                        current_detent_center = prev_vel_angle + latest_sub_position_unit * config.position_width_radians;
+                    } else if (bench.test == 2) {
+                        trace_armed = true;
+                        trace_wait_seconds = bench.values_count > 0 ? bench.values[0] : 0;
+                        trace_seconds = 0;
+                        trace_every = bench.values_count > 1 && bench.values[1] >= 1 ? (uint32_t)bench.values[1] : 1;
+                        trace_skipped = 0;
+                        trace_count = 0;
+                        trace_sent = 0;
+                    }
+                    break;
+                }
                 case CommandType::TOGGLE_INVERT: {
                     invert_rotation = !invert_rotation;
                     rotation_sign = invert_rotation ? -1.0f : 1.0f;
+                    follow_track.cancel();
                     virtual_velocity = 0.0f;
                     velocity_lpf = 0.0f;
                     windowed_velocity = 0.0f;
@@ -470,7 +584,8 @@ void MotorTask::run() {
         // If we are not moving and we're close to the center (but not exactly there), slowly adjust the centerpoint to match the current position
         uint32_t now_ms = millis();
         idle_check_velocity_ewma = shaft_velocity * IDLE_VELOCITY_EWMA_ALPHA + idle_check_velocity_ewma * (1 - IDLE_VELOCITY_EWMA_ALPHA);
-        if (fabsf(idle_check_velocity_ewma) > IDLE_VELOCITY_RAD_PER_SEC || virtual_velocity != 0.0f) {
+        // A followed knob is moved on purpose, slowly at times; re-centring would shift its positions under it
+        if (fabsf(idle_check_velocity_ewma) > IDLE_VELOCITY_RAD_PER_SEC || virtual_velocity != 0.0f || follow_track.active) {
             last_idle_start = 0;
         } else {
             if (last_idle_start == 0) {
@@ -529,6 +644,11 @@ void MotorTask::run() {
         bool out_of_bounds = num_positions > 0
             && ((angle_to_detent_center > 0.0f && current_position == config.min_position)
                 || (angle_to_detent_center < 0.0f && current_position == config.max_position));
+
+        // While following, a spring around the commanded position replaces the detents; endstops still win
+        const float follow_error = follow_track.advance(dt, current_position + latest_sub_position_unit,
+            config.position_width_radians, num_positions > 0, config.min_position, config.max_position);
+        const bool following = follow_track.active && !out_of_bounds;
 
         // Multi-detent travel gate: prevents strong coarse detent self-snaps (< 1.1 detent widths)
         // from falsely triggering flywheel coasting or collapsing detent_scale
@@ -678,6 +798,13 @@ void MotorTask::run() {
                 }
             }
         }
+        if (follow_track.active) {
+            // The motor's own motion must not be taken for a flick, now or as following ends
+            virtual_velocity = 0.0f;
+            inertia_torque = 0.0f;
+            inertia_hand_driven = false;
+            inertia_rearm_ready = false;
+        }
 
         // Velocity-mapped detent strength curve:
         // Only unlock velocity fade-out once multi-detent travel is confirmed (or flywheel is coasting),
@@ -703,16 +830,22 @@ void MotorTask::run() {
         detent_scale_lpf += DETENT_SCALE_SLEW_ALPHA * (target_detent_scale - detent_scale_lpf);
         float detent_scale = out_of_bounds ? 1.0f : detent_scale_lpf;
 
-        // Passive vibration suppression: reduce spring/derivative gain without injecting phase-lagged velocity torque
-        float vib_gain_scale = 1.0f - VIB_MAX_GAIN_REDUCTION * vib_level;
-        float vib_d_scale = 1.0f - 0.95f * vib_level;
+        // Passive vibration suppression: reduce spring/derivative gain without injecting phase-lagged velocity torque.
+        // It hears the motor's cogging as buzz at 1 rad/s, and following cannot spare the spring, so it stays out of that
+        const float vib_applied = following ? 0.0f : vib_level;
+        float vib_gain_scale = 1.0f - VIB_MAX_GAIN_REDUCTION * vib_applied;
+        float vib_d_scale = 1.0f - 0.95f * vib_applied;
         float raw_p = out_of_bounds
             ? fminf(MAX_STABLE_SPRING_P, config.endstop_strength_unit * 4.0f)
+            : following
+            ? fminf(MAX_STABLE_SPRING_P, follow_tuning.strength * FOC_PID_P)
             : fminf(MAX_STABLE_SPRING_P, config.detent_strength_unit * FOC_PID_P * detent_scale);
         motor.PID_velocity.limit = FOC_VOLTAGE_LIMIT;
         motor.PID_velocity.P = raw_p * vib_gain_scale;
         // Scale derivative by 0.2x for 5 kHz vs original 1 kHz Ts, plus speed curve & vibration suppression
-        motor.PID_velocity.D = out_of_bounds ? 0.0f : (configured_pid_d * 0.2f * detent_scale * vib_d_scale);
+        motor.PID_velocity.D = out_of_bounds ? 0.0f
+            : following ? (follow_tuning.derivative * vib_d_scale)
+            : (configured_pid_d * 0.2f * detent_scale * vib_d_scale);
 
         float applied_torque = 0.0f;
         float detent_torque = 0.0f;
@@ -723,7 +856,7 @@ void MotorTask::run() {
         } else {
             float input = -angle_to_detent_center + dead_zone_adjustment;
             bool in_active_detent = has_detents;
-            if (!out_of_bounds && config.detent_positions_count > 0) {
+            if (!following && !out_of_bounds && config.detent_positions_count > 0) {
                 in_active_detent = false;
                 for (uint8_t i = 0; i < config.detent_positions_count; i++) {
                     if (config.detent_positions[i] == current_position) {
@@ -735,17 +868,44 @@ void MotorTask::run() {
                     input = 0;
                 }
             }
-            detent_torque = motor.PID_velocity(input);
             float settle_damping = 0.0f;
-            if (!out_of_bounds && virtual_velocity == 0.0f && in_active_detent && config.position_width_radians >= radians(3.0f)) {
-                // Critically damp steep coarse detent snaps when not coasting so they settle dead-on center without overshooting
-                settle_damping = -0.08f * detent_scale * velocity_lpf;
+            if (following) {
+                detent_torque = motor.PID_velocity.P * follow_error + motor.PID_velocity.D * (follow_error - follow_last_error) / dt;
+                const float commanded_velocity = follow_track.commanded_per_second * config.position_width_radians;
+                if (follow_track.hand_nonce != follow_integral_nonce) {
+                    // It was pushing the way the motor was going; the hand has not asked for that
+                    follow_integral_nonce = follow_track.hand_nonce;
+                    follow_integral = 0;
+                } else if (fabsf(commanded_velocity) < FOLLOW_MOVING_RAD_PER_SEC) {
+                    // Left on, it would wind up against a held knob and hunt around a resting one
+                    follow_integral -= follow_integral * fminf(1.0f, dt / FOLLOW_INTEGRAL_FADE_SECONDS);
+                } else {
+                    // Counting only a little of a large error keeps it from winding up while the shaft sticks; what
+                    // it has built would then throw the shaft past the command, so there it lets go fast
+                    const float counted = follow_integral * follow_error < 0
+                        ? follow_tuning.integral_release * follow_error
+                        : CLAMP<float>(follow_error, -follow_tuning.integral_reach, follow_tuning.integral_reach);
+                    follow_integral = CLAMP<float>(follow_integral + follow_tuning.integral * counted * dt,
+                        -follow_tuning.integral_max, follow_tuning.integral_max);
+                }
+                settle_damping = follow_integral;
+            } else {
+                detent_torque = motor.PID_velocity(input);
+                if (!out_of_bounds && virtual_velocity == 0.0f && in_active_detent && config.position_width_radians >= radians(3.0f)) {
+                    // Critically damp steep coarse detent snaps when not coasting so they settle dead-on center without overshooting
+                    settle_damping = -0.08f * detent_scale * velocity_lpf;
+                }
             }
+            follow_last_error = follow_error;
             float torque = detent_torque + inertia_torque + settle_damping;
             torque = CLAMP<float>(torque, -FOC_VOLTAGE_LIMIT, FOC_VOLTAGE_LIMIT);
             applied_torque = torque;
             torque *= rotation_sign;
             motor.move(torque);
+            if (following) {
+                // The library would apply this only after the next sensor read; following cannot be damped through that delay
+                motor.setPhaseVoltage(motor.voltage.q, motor.voltage.d, motor.electrical_angle);
+            }
         }
 
         if (telemetry_enabled && now_ms - last_telemetry_ms >= 25) {
@@ -770,6 +930,109 @@ void MotorTask::run() {
             last_telemetry_ms = now_ms;
         }
 
+        // The knob cannot be watched from outside its case, so it says once a second how following is going
+        const float follow_position = current_position + latest_sub_position_unit;
+        if (!follow_track.active) {
+            follow_integral = 0;
+            follow_loops = 0;
+            follow_report_ms = now_ms;
+            follow_reported_nonce = follow_track.hand_nonce;
+            follow_reported_position = follow_position;
+            follow_run_seconds = 0;
+            follow_run_hands = 0;
+            follow_run_vib_sum = 0;
+        } else {
+            if (follow_loops == 0) {
+                follow_held_loops = 0;
+                follow_error_sum = follow_error_max = follow_torque_sum = follow_vib_max = 0;
+                follow_speed_min = 1e9f;
+                follow_speed_max = -1e9f;
+                follow_window_ms = now_ms;
+                follow_window_position = follow_position;
+            }
+            follow_loops++;
+            follow_held_loops += follow_track.held_back ? 1 : 0;
+            follow_error_sum += fabsf(follow_error);
+            follow_error_max = fmaxf(follow_error_max, fabsf(follow_error));
+            follow_torque_sum += fabsf(applied_torque);
+            follow_vib_max = fmaxf(follow_vib_max, vib_level);
+            if (now_ms - follow_window_ms >= 20) {
+                const float speed = -(follow_position - follow_window_position) * config.position_width_radians * 1000.0f / (now_ms - follow_window_ms);
+                follow_speed_min = fminf(follow_speed_min, speed);
+                follow_speed_max = fmaxf(follow_speed_max, speed);
+                follow_window_ms = now_ms;
+                follow_window_position = follow_position;
+            }
+            if (now_ms - follow_report_ms >= FOLLOW_REPORT_MILLIS) {
+                const uint8_t hands = follow_track.hand_nonce - follow_reported_nonce;
+                follow_run_seconds++;
+                follow_run_hands += hands;
+                follow_run_vib_sum += follow_vib_max;
+                snprintf(
+                    report_buf_,
+                    sizeof(report_buf_),
+                    "follow t=%us off=%.0f/%.0fmrad v=%.2f vib=%.2f/%.2f held=%d%% hands=%u/%u spd=%.2f/%.2f rip=%.2f..%.2f pos=%.1f",
+                    (unsigned)follow_run_seconds,
+                    1000.0f * follow_error_sum / follow_loops,
+                    1000.0f * follow_error_max,
+                    follow_torque_sum / follow_loops,
+                    follow_vib_max,
+                    follow_run_vib_sum / follow_run_seconds,
+                    (int)(100 * follow_held_loops / follow_loops),
+                    (unsigned)hands,
+                    (unsigned)follow_run_hands,
+                    -(follow_position - follow_reported_position) * config.position_width_radians * 1000.0f / (now_ms - follow_report_ms),
+                    -follow_track.target_per_second * config.position_width_radians,
+                    follow_speed_min,
+                    follow_speed_max,
+                    follow_position);
+                log(report_buf_);
+                follow_loops = 0;
+                follow_report_ms = now_ms;
+                follow_reported_nonce = follow_track.hand_nonce;
+                follow_reported_position = follow_position;
+            }
+        }
+
+        if (trace_armed) {
+            if (follow_track.active && trace_count < FOLLOW_TRACE_SAMPLES) {
+                if (trace_wait_seconds > 0) {
+                    trace_wait_seconds -= dt;
+                } else {
+                    trace_seconds += dt;
+                    if (++trace_skipped >= trace_every) {
+                        trace_skipped = 0;
+                        // Timed from the first sample to the last
+                        if (trace_count == 0) {
+                            trace_seconds = 0;
+                        }
+                        follow_trace[trace_count][0] = (int16_t)CLAMP<float>(follow_error * 10000.0f, -32000.0f, 32000.0f);
+                        follow_trace[trace_count][1] = (int16_t)CLAMP<float>(applied_torque * 1000.0f, -32000.0f, 32000.0f);
+                        follow_trace[trace_count][2] = (int16_t)CLAMP<float>(windowed_velocity * 100.0f, -32000.0f, 32000.0f);
+                        trace_count++;
+                    }
+                }
+            } else if (trace_count > 0 && now_ms - trace_sent_ms >= 40) {
+                // Full, or following ended early: what there is goes out slowly enough for the log queue
+                const size_t whole = trace_count - trace_count % FOLLOW_TRACE_PER_LINE;
+                if (trace_sent < whole) {
+                    int length = snprintf(report_buf_, sizeof(report_buf_), "bench trc %03u ", (unsigned)trace_sent);
+                    for (size_t i = 0; i < FOLLOW_TRACE_PER_LINE; i++) {
+                        const int16_t* sample = follow_trace[trace_sent + i];
+                        length += snprintf(report_buf_ + length, sizeof(report_buf_) - length, "%04x%04x%04x",
+                            (uint16_t)sample[0], (uint16_t)sample[1], (uint16_t)sample[2]);
+                    }
+                    log(report_buf_);
+                    trace_sent += FOLLOW_TRACE_PER_LINE;
+                } else {
+                    snprintf(report_buf_, sizeof(report_buf_), "bench done trace every=%u us=%u", (unsigned)trace_every, (unsigned)(trace_seconds * 1e6f));
+                    log(report_buf_);
+                    trace_armed = false;
+                }
+                trace_sent_ms = now_ms;
+            }
+        }
+
         // Publish current status to other registered tasks periodically
         if (now_ms - last_publish > 5) {
             publish({
@@ -777,6 +1040,9 @@ void MotorTask::run() {
                 .sub_position_unit = latest_sub_position_unit,
                 .has_config = true,
                 .config = config,
+                .press_nonce = 0,
+                .follow_hand_nonce = follow_track.hand_nonce,
+                .following = follow_track.active,
             });
             last_publish = now_ms;
         }
@@ -829,6 +1095,91 @@ void MotorTask::playHaptic(bool press) {
         }
     };
     xQueueSend(queue_, &command, portMAX_DELAY);
+}
+
+void MotorTask::follow(const PB_Follow& follow) {
+    Command command = {
+        .command_type = CommandType::FOLLOW,
+        .data = {
+            .follow = follow,
+        }
+    };
+    // A full queue costs this one update instead of stalling the serial task
+    xQueueSend(queue_, &command, 0);
+}
+
+void MotorTask::bench(const PB_Bench& bench) {
+    Command command = {
+        .command_type = CommandType::BENCH,
+        .data = {
+            .bench = bench,
+        }
+    };
+    xQueueSend(queue_, &command, portMAX_DELAY);
+}
+
+static void benchDrive(BLDCMotor& motor, float volts, uint32_t duration_ms) {
+    motor.move(volts);
+    const uint32_t start_ms = millis();
+    while (millis() - start_ms < duration_ms) {
+        motor.loopFOC();
+        delayMicroseconds(FOC_LOOP_PERIOD_US);
+    }
+}
+
+// Drives the motor open loop to find the voltage that starts it from rest at several places, and
+// the speed it settles at for a range of voltages, each way round
+void MotorTask::benchFriction(float max_volts) {
+    max_volts = CLAMP<float>(max_volts, 0.2f, FOC_VOLTAGE_LIMIT * 0.5f);
+    for (int place = 0; place < 6; place++) {
+        for (int direction = 1; direction >= -1; direction -= 2) {
+            benchDrive(motor, 0, 250);
+            const float start_angle = motor.shaftAngle();
+            const uint32_t start_us = micros();
+            float volts = 0;
+            bool moved = false;
+            while (!moved && volts < max_volts) {
+                volts = 0.4f * (micros() - start_us) * 1e-6f;
+                motor.move(direction * volts);
+                motor.loopFOC();
+                delayMicroseconds(FOC_LOOP_PERIOD_US);
+                moved = fabsf(motor.shaftAngle() - start_angle) > 0.01f;
+            }
+            snprintf(report_buf_, sizeof(report_buf_), "bench start dir=%+d at=%.2f v=%.2f%s",
+                direction, fmodf(start_angle, _2PI), volts, moved ? "" : " stuck");
+            log(report_buf_);
+            // On a little, so the next start is from another place on the motor
+            benchDrive(motor, direction * fminf(max_volts, volts + 0.15f), 80);
+        }
+    }
+    static const float levels[] = {0.15f, 0.2f, 0.3f, 0.4f, 0.5f, 0.7f, 1.0f};
+    for (float level : levels) {
+        if (level > max_volts) {
+            break;
+        }
+        for (int direction = 1; direction >= -1; direction -= 2) {
+            benchDrive(motor, direction * level, 200);
+            const float from_angle = motor.shaftAngle();
+            float window_angle = from_angle;
+            float slowest = 1e9f;
+            float fastest = -1e9f;
+            for (int window = 0; window < 16; window++) {
+                benchDrive(motor, direction * level, 25);
+                const float angle = motor.shaftAngle();
+                const float speed = direction * (angle - window_angle) / 0.025f;
+                window_angle = angle;
+                slowest = fminf(slowest, speed);
+                fastest = fmaxf(fastest, speed);
+            }
+            snprintf(report_buf_, sizeof(report_buf_), "bench run v=%+.2f spd=%.2f min=%.2f max=%.2f",
+                direction * level, direction * (window_angle - from_angle) / 0.4f, slowest, fastest);
+            log(report_buf_);
+            benchDrive(motor, 0, 150);
+        }
+    }
+    motor.move(0);
+    motor.loopFOC();
+    log("bench done friction");
 }
 
 void MotorTask::runCalibration() {

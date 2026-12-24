@@ -14,6 +14,8 @@ enum class CommandType {
     CALIBRATE,
     CONFIG,
     HAPTIC,
+    FOLLOW,
+    BENCH,
     TOGGLE_INVERT,
     TOGGLE_TELEMETRY,
     SUSPEND,
@@ -29,6 +31,8 @@ struct Command {
         uint8_t unused;
         PB_SmartKnobConfig config;
         HapticData haptic;
+        PB_Follow follow;
+        PB_Bench bench;
     };
     CommandData data;
 };
@@ -42,6 +46,10 @@ class MotorTask : public Task<MotorTask> {
 
         void setConfig(const PB_SmartKnobConfig& config);
         void playHaptic(bool press);
+        // Carries the knob along a moving position of the current config until that changes
+        void follow(const PB_Follow& follow);
+        // Measures or tunes the motor with nobody at the knob; results arrive as log lines
+        void bench(const PB_Bench& bench);
         void runCalibration();
         void toggleTelemetry();
         void toggleInvertRotation();
@@ -64,6 +72,7 @@ class MotorTask : public Task<MotorTask> {
         // BLDC motor & driver instance
         BLDCMotor motor = BLDCMotor(1);
         char telemetry_buf_[160];
+        char report_buf_[256];
     #if SK_DRIVER_3PWM
         #if defined(PIN_DRIVER_EN) && PIN_DRIVER_EN >= 0
         BLDCDriver3PWM driver = BLDCDriver3PWM(PIN_UH, PIN_VH, PIN_WH, PIN_DRIVER_EN);
@@ -76,6 +85,7 @@ class MotorTask : public Task<MotorTask> {
 
         void publish(const PB_SmartKnobState& state);
         void calibrate();
+        void benchFriction(float max_volts);
         void checkSensorError();
         void log(const char* msg);
 };

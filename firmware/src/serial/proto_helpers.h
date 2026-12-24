@@ -28,5 +28,7 @@ bool state_eq(PB_SmartKnobState& first, PB_SmartKnobState& second) {
     return first.has_config == second.has_config
         && (!first.has_config || config_eq(first.config, second.config))
         && first.current_position == second.current_position
-        && first.sub_position_unit == second.sub_position_unit;
+        && first.sub_position_unit == second.sub_position_unit
+        && first.follow_hand_nonce == second.follow_hand_nonce
+        && first.following == second.following;
 }

@@ -174,6 +174,12 @@ typedef struct _PB_SmartKnobState {
  that a press has taken place at some point even if the State was lost during the press
  itself. Is this overkill? Probably, let's revisit in future protocol versions. */
     uint8_t press_nonce;
+    /* *
+ Changes each time a hand turns the knob while it is following (see Follow). The position in
+ this State is then where the hand has put the knob, and the host should take it from there. */
+    uint8_t follow_hand_nonce;
+    /* * True while the knob is following. */
+    bool following;
 } PB_SmartKnobState;
 
 typedef struct _PB_RequestState {
@@ -187,9 +193,45 @@ typedef struct _PB_PlayHaptic {
 } PB_PlayHaptic;
 
 /* *
+ Has the motor carry the knob along a moving position of the config in effect, so the knob can
+ track something that moves by itself, such as a playhead. One message is enough: the knob keeps
+ the position moving at positions_per_second until it reaches a bound, and a later Follow only
+ corrects it. Only bounded configs can be followed.
+
+ A hand that turns the knob moves the position with it: once the shaft has travelled 1.5 degrees
+ away from where the motor is taking it, the position is wherever the knob is, State's
+ follow_hand_nonce changes, and the knob waits there until the next Follow sets it going again.
+ A knob that is merely held still is pressed gently and catches up when let go. Following ends
+ on cancel or on a config that changes the mode or position. */
+typedef struct _PB_Follow {
+    /* * Position to be at now, in the units of State's current_position plus sub_position_unit. */
+    float position;
+    /* * How fast that position moves from now on. */
+    float positions_per_second;
+    /* * Stop following now. The other fields are ignored. */
+    bool cancel;
+} PB_Follow;
+
+/* *
+ Bench work on the motor, for measuring and tuning it with nobody at the knob. Results come
+ back as Log messages that start with "bench".
+
+ test 0 sets the follow tuning: values are the fields of FollowTuning in motor_task.cpp, in order.
+ test 1 measures friction with the motor driven open loop: values[0] is the highest voltage.
+ test 2 records the next follow: values[0] seconds after it starts, one sample every values[1]
+ control loops, 256 samples of shaft error, drive voltage and speed. */
+typedef struct _PB_Bench {
+    uint8_t test;
+    pb_size_t values_count;
+    float values[12];
+} PB_Bench;
+
+/* *
  Starts a firmware update sent over this link. The knob stops its motor and answers this
  and every later firmware message with a FirmwareStatus. An update that fails, or goes
- quiet for 15 seconds, ends with the knob restarting into the firmware it was running. */
+ quiet for 15 seconds, ends with the knob restarting into the firmware it was running.
+ Once an update has ended either way, the knob repeats the final FirmwareStatus for two
+ seconds and then restarts. */
 typedef struct _PB_FirmwareBegin {
     /* * Size of the application image in bytes. */
     uint32_t size;
@@ -219,6 +261,8 @@ typedef struct _PB_ToSmartknob {
         PB_FirmwareBegin firmware_begin;
         PB_FirmwareChunk firmware_chunk;
         PB_FirmwareEnd firmware_end;
+        PB_Follow follow;
+        PB_Bench bench;
     } payload;
 } PB_ToSmartknob;
 
@@ -273,10 +317,12 @@ extern "C" {
 #define PB_ToSmartknob_init_default              {0, 0, 0, {PB_RequestState_init_default}}
 #define PB_Ack_init_default                      {0}
 #define PB_Log_init_default                      {""}
-#define PB_SmartKnobState_init_default           {0, 0, false, PB_SmartKnobConfig_init_default, 0}
+#define PB_SmartKnobState_init_default           {0, 0, false, PB_SmartKnobConfig_init_default, 0, 0, 0}
 #define PB_SmartKnobConfig_init_default          {0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, {0, 0, 0, 0, 0}, 0, 0, 0, 0, 0}
 #define PB_RequestState_init_default             {0}
 #define PB_PlayHaptic_init_default               {0}
+#define PB_Follow_init_default                   {0, 0, 0}
+#define PB_Bench_init_default                    {0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}
 #define PB_FirmwareBegin_init_default            {0}
 #define PB_FirmwareChunk_init_default            {0, {0, {0}}}
 #define PB_FirmwareEnd_init_default              {0}
@@ -288,10 +334,12 @@ extern "C" {
 #define PB_ToSmartknob_init_zero                 {0, 0, 0, {PB_RequestState_init_zero}}
 #define PB_Ack_init_zero                         {0}
 #define PB_Log_init_zero                         {""}
-#define PB_SmartKnobState_init_zero              {0, 0, false, PB_SmartKnobConfig_init_zero, 0}
+#define PB_SmartKnobState_init_zero              {0, 0, false, PB_SmartKnobConfig_init_zero, 0, 0, 0}
 #define PB_SmartKnobConfig_init_zero             {0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, {0, 0, 0, 0, 0}, 0, 0, 0, 0, 0}
 #define PB_RequestState_init_zero                {0}
 #define PB_PlayHaptic_init_zero                  {0}
+#define PB_Follow_init_zero                      {0, 0, 0}
+#define PB_Bench_init_zero                       {0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}
 #define PB_FirmwareBegin_init_zero               {0}
 #define PB_FirmwareChunk_init_zero               {0, {0, {0}}}
 #define PB_FirmwareEnd_init_zero                 {0}
@@ -323,7 +371,14 @@ extern "C" {
 #define PB_SmartKnobState_sub_position_unit_tag  2
 #define PB_SmartKnobState_config_tag             3
 #define PB_SmartKnobState_press_nonce_tag        4
+#define PB_SmartKnobState_follow_hand_nonce_tag  5
+#define PB_SmartKnobState_following_tag          6
 #define PB_PlayHaptic_press_tag                  1
+#define PB_Follow_position_tag                   1
+#define PB_Follow_positions_per_second_tag       2
+#define PB_Follow_cancel_tag                     3
+#define PB_Bench_test_tag                        1
+#define PB_Bench_values_tag                      2
 #define PB_FirmwareBegin_size_tag                1
 #define PB_FirmwareChunk_offset_tag              1
 #define PB_FirmwareChunk_data_tag                2
@@ -335,6 +390,8 @@ extern "C" {
 #define PB_ToSmartknob_firmware_begin_tag        6
 #define PB_ToSmartknob_firmware_chunk_tag        7
 #define PB_ToSmartknob_firmware_end_tag          8
+#define PB_ToSmartknob_follow_tag                9
+#define PB_ToSmartknob_bench_tag                 10
 #define PB_FirmwareStatus_offset_tag             1
 #define PB_FirmwareStatus_failed_tag             2
 #define PB_FirmwareStatus_done_tag               3
@@ -375,7 +432,9 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload,smartknob_config,payload.smartknob_c
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload,play_haptic,payload.play_haptic),   5) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload,firmware_begin,payload.firmware_begin),   6) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (payload,firmware_chunk,payload.firmware_chunk),   7) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (payload,firmware_end,payload.firmware_end),   8)
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload,firmware_end,payload.firmware_end),   8) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload,follow,payload.follow),   9) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (payload,bench,payload.bench),  10)
 #define PB_ToSmartknob_CALLBACK NULL
 #define PB_ToSmartknob_DEFAULT NULL
 #define PB_ToSmartknob_payload_request_state_MSGTYPE PB_RequestState
@@ -384,6 +443,8 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (payload,firmware_end,payload.firmware_end), 
 #define PB_ToSmartknob_payload_firmware_begin_MSGTYPE PB_FirmwareBegin
 #define PB_ToSmartknob_payload_firmware_chunk_MSGTYPE PB_FirmwareChunk
 #define PB_ToSmartknob_payload_firmware_end_MSGTYPE PB_FirmwareEnd
+#define PB_ToSmartknob_payload_follow_MSGTYPE PB_Follow
+#define PB_ToSmartknob_payload_bench_MSGTYPE PB_Bench
 
 #define PB_Ack_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   nonce,             1)
@@ -399,7 +460,9 @@ X(a, STATIC,   SINGULAR, STRING,   msg,               1)
 X(a, STATIC,   SINGULAR, INT32,    current_position,   1) \
 X(a, STATIC,   SINGULAR, FLOAT,    sub_position_unit,   2) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  config,            3) \
-X(a, STATIC,   SINGULAR, UINT32,   press_nonce,       4)
+X(a, STATIC,   SINGULAR, UINT32,   press_nonce,       4) \
+X(a, STATIC,   SINGULAR, UINT32,   follow_hand_nonce,   5) \
+X(a, STATIC,   SINGULAR, BOOL,     following,         6)
 #define PB_SmartKnobState_CALLBACK NULL
 #define PB_SmartKnobState_DEFAULT NULL
 #define PB_SmartKnobState_config_MSGTYPE PB_SmartKnobConfig
@@ -433,6 +496,19 @@ X(a, STATIC,   SINGULAR, FLOAT,    detent_speed_curve,  16)
 X(a, STATIC,   SINGULAR, BOOL,     press,             1)
 #define PB_PlayHaptic_CALLBACK NULL
 #define PB_PlayHaptic_DEFAULT NULL
+
+#define PB_Follow_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, FLOAT,    position,          1) \
+X(a, STATIC,   SINGULAR, FLOAT,    positions_per_second,   2) \
+X(a, STATIC,   SINGULAR, BOOL,     cancel,            3)
+#define PB_Follow_CALLBACK NULL
+#define PB_Follow_DEFAULT NULL
+
+#define PB_Bench_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT32,   test,              1) \
+X(a, STATIC,   REPEATED, FLOAT,    values,            2)
+#define PB_Bench_CALLBACK NULL
+#define PB_Bench_DEFAULT NULL
 
 #define PB_FirmwareBegin_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   size,              1)
@@ -488,6 +564,8 @@ extern const pb_msgdesc_t PB_SmartKnobState_msg;
 extern const pb_msgdesc_t PB_SmartKnobConfig_msg;
 extern const pb_msgdesc_t PB_RequestState_msg;
 extern const pb_msgdesc_t PB_PlayHaptic_msg;
+extern const pb_msgdesc_t PB_Follow_msg;
+extern const pb_msgdesc_t PB_Bench_msg;
 extern const pb_msgdesc_t PB_FirmwareBegin_msg;
 extern const pb_msgdesc_t PB_FirmwareChunk_msg;
 extern const pb_msgdesc_t PB_FirmwareEnd_msg;
@@ -505,6 +583,8 @@ extern const pb_msgdesc_t PB_StrainCalibration_msg;
 #define PB_SmartKnobConfig_fields &PB_SmartKnobConfig_msg
 #define PB_RequestState_fields &PB_RequestState_msg
 #define PB_PlayHaptic_fields &PB_PlayHaptic_msg
+#define PB_Follow_fields &PB_Follow_msg
+#define PB_Bench_fields &PB_Bench_msg
 #define PB_FirmwareBegin_fields &PB_FirmwareBegin_msg
 #define PB_FirmwareChunk_fields &PB_FirmwareChunk_msg
 #define PB_FirmwareEnd_fields &PB_FirmwareEnd_msg
@@ -515,10 +595,12 @@ extern const pb_msgdesc_t PB_StrainCalibration_msg;
 
 /* Maximum encoded size of messages (where known) */
 #define PB_Ack_size                              6
+#define PB_Bench_size                            63
 #define PB_FirmwareBegin_size                    6
 #define PB_FirmwareChunk_size                    169
 #define PB_FirmwareEnd_size                      0
 #define PB_FirmwareStatus_size                   10
+#define PB_Follow_size                           12
 #define PB_FromSmartKnob_size                    264
 #define PB_Log_size                              258
 #define PB_MotorCalibration_size                 15
@@ -526,7 +608,7 @@ extern const pb_msgdesc_t PB_StrainCalibration_msg;
 #define PB_PlayHaptic_size                       2
 #define PB_RequestState_size                     0
 #define PB_SmartKnobConfig_size                  200
-#define PB_SmartKnobState_size                   222
+#define PB_SmartKnobState_size                   227
 #define PB_StrainCalibration_size                22
 #define PB_ToSmartknob_size                      212
 

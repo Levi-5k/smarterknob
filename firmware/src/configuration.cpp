@@ -57,11 +57,12 @@ bool Configuration::loadFromDisk() {
     snprintf(
         buf,
         sizeof(buf),
-        "Motor calibration: calib=%u, pole_pairs=%u, zero_offset=%.2f, cw=%u",
+        "Motor calibration: calib=%u, pole_pairs=%u, zero_offset=%.2f, cw=%u, cogging=%u",
         pb_buffer_.motor.calibrated,
         pb_buffer_.motor.pole_pairs,
         pb_buffer_.motor.zero_electrical_offset,
-        pb_buffer_.motor.direction_cw
+        pb_buffer_.motor.direction_cw,
+        (unsigned)pb_buffer_.cogging.size
     );
     log(buf);
     return true;
@@ -125,6 +126,18 @@ bool Configuration::setStrainCalibrationAndSave(PB_StrainCalibration& strain_cal
         SemaphoreGuard lock(mutex_);
         pb_buffer_.strain = strain_calibration;
         pb_buffer_.has_strain = true;
+    }
+    return saveToDisk();
+}
+
+bool Configuration::setCoggingAndSave(const int8_t* cogging, size_t count) {
+    if (count > sizeof(pb_buffer_.cogging.bytes)) {
+        return false;
+    }
+    {
+        SemaphoreGuard lock(mutex_);
+        pb_buffer_.cogging.size = (pb_size_t)count;
+        memcpy(pb_buffer_.cogging.bytes, cogging, count);
     }
     return saveToDisk();
 }

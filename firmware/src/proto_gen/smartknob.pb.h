@@ -90,13 +90,13 @@ typedef struct _PB_SmartKnobConfig {
     char text[51];
     /* *
  For a "magnetic" detent mode - where not all positions should have detents - this
- specifies which positions (up to 5) have detents enabled. The knob will feel like it
+ specifies which positions (up to 16) have detents enabled. The knob will feel like it
  is "magnetically" attracted to those positions, and will rotate smoothy past all
  other positions.
 
- If you want to have more than 5 magnetic detent positions, you will need to dynamically
+ If you want to have more than 16 magnetic detent positions, you will need to dynamically
  update this list as the knob is rotated. A recommended approach is to always send the
- _nearest_ 5 detent positions, and send a new Config message whenever the list of
+ _nearest_ 16 detent positions, and send a new Config message whenever the list of
  positions nearest the current position (as reported via State messages) changes.
 
  This approach enables effectively unbounded detent positions while keeping Config
@@ -104,7 +104,7 @@ typedef struct _PB_SmartKnobConfig {
  since multiple detent positions can be sent in advance; a full round-trip Config-State
  isn't needed between each detent in order to keep up. */
     pb_size_t detent_positions_count;
-    int32_t detent_positions[5];
+    int32_t detent_positions[16];
     /* *
  Advanced feature for shifting the defined snap_point away from the center (position 0)
  for implementing asymmetric detents. Typical value: 0 (symmetric detent force).
@@ -219,7 +219,9 @@ typedef struct _PB_Follow {
  test 0 sets the follow tuning: values are the fields of FollowTuning in motor_task.cpp, in order.
  test 1 measures friction with the motor driven open loop: values[0] is the highest voltage.
  test 2 records the next follow: values[0] seconds after it starts, one sample every values[1]
- control loops, 256 samples of shaft error, drive voltage and speed. */
+ control loops, 256 samples of shaft error, drive voltage and speed.
+ test 3 sweeps one revolution each way under the follow controller (at values[0] rad/s, default
+ 0.2), saves the 256-bin cogging map to PersistentConfiguration and logs the bin averages. */
 typedef struct _PB_Bench {
     uint8_t test;
     pb_size_t values_count;
@@ -299,12 +301,14 @@ typedef struct _PB_StrainCalibration {
     int32_t press_delta;
 } PB_StrainCalibration;
 
+typedef PB_BYTES_ARRAY_T(256) PB_PersistentConfiguration_cogging_t;
 typedef struct _PB_PersistentConfiguration {
     uint32_t version;
     bool has_motor;
     PB_MotorCalibration motor;
     bool has_strain;
     PB_StrainCalibration strain;
+    PB_PersistentConfiguration_cogging_t cogging;
 } PB_PersistentConfiguration;
 
 
@@ -318,7 +322,7 @@ extern "C" {
 #define PB_Ack_init_default                      {0}
 #define PB_Log_init_default                      {""}
 #define PB_SmartKnobState_init_default           {0, 0, false, PB_SmartKnobConfig_init_default, 0, 0, 0}
-#define PB_SmartKnobConfig_init_default          {0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, {0, 0, 0, 0, 0}, 0, 0, 0, 0, 0}
+#define PB_SmartKnobConfig_init_default          {0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, 0, 0, 0, 0}
 #define PB_RequestState_init_default             {0}
 #define PB_PlayHaptic_init_default               {0}
 #define PB_Follow_init_default                   {0, 0, 0}
@@ -327,7 +331,7 @@ extern "C" {
 #define PB_FirmwareChunk_init_default            {0, {0, {0}}}
 #define PB_FirmwareEnd_init_default              {0}
 #define PB_FirmwareStatus_init_default           {0, 0, 0}
-#define PB_PersistentConfiguration_init_default  {0, false, PB_MotorCalibration_init_default, false, PB_StrainCalibration_init_default}
+#define PB_PersistentConfiguration_init_default  {0, false, PB_MotorCalibration_init_default, false, PB_StrainCalibration_init_default, {0, {0}}}
 #define PB_MotorCalibration_init_default         {0, 0, 0, 0}
 #define PB_StrainCalibration_init_default        {0, 0}
 #define PB_FromSmartKnob_init_zero               {0, 0, {PB_Ack_init_zero}}
@@ -335,7 +339,7 @@ extern "C" {
 #define PB_Ack_init_zero                         {0}
 #define PB_Log_init_zero                         {""}
 #define PB_SmartKnobState_init_zero              {0, 0, false, PB_SmartKnobConfig_init_zero, 0, 0, 0}
-#define PB_SmartKnobConfig_init_zero             {0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, {0, 0, 0, 0, 0}, 0, 0, 0, 0, 0}
+#define PB_SmartKnobConfig_init_zero             {0, 0, 0, 0, 0, 0, 0, 0, 0, "", 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, 0, 0, 0, 0}
 #define PB_RequestState_init_zero                {0}
 #define PB_PlayHaptic_init_zero                  {0}
 #define PB_Follow_init_zero                      {0, 0, 0}
@@ -344,7 +348,7 @@ extern "C" {
 #define PB_FirmwareChunk_init_zero               {0, {0, {0}}}
 #define PB_FirmwareEnd_init_zero                 {0}
 #define PB_FirmwareStatus_init_zero              {0, 0, 0}
-#define PB_PersistentConfiguration_init_zero     {0, false, PB_MotorCalibration_init_zero, false, PB_StrainCalibration_init_zero}
+#define PB_PersistentConfiguration_init_zero     {0, false, PB_MotorCalibration_init_zero, false, PB_StrainCalibration_init_zero, {0, {0}}}
 #define PB_MotorCalibration_init_zero            {0, 0, 0, 0}
 #define PB_StrainCalibration_init_zero           {0, 0}
 
@@ -409,6 +413,7 @@ extern "C" {
 #define PB_PersistentConfiguration_version_tag   1
 #define PB_PersistentConfiguration_motor_tag     2
 #define PB_PersistentConfiguration_strain_tag    3
+#define PB_PersistentConfiguration_cogging_tag   4
 
 /* Struct field encoding specification for nanopb */
 #define PB_FromSmartKnob_FIELDLIST(X, a) \
@@ -536,7 +541,8 @@ X(a, STATIC,   SINGULAR, BOOL,     done,              3)
 #define PB_PersistentConfiguration_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   version,           1) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  motor,             2) \
-X(a, STATIC,   OPTIONAL, MESSAGE,  strain,            3)
+X(a, STATIC,   OPTIONAL, MESSAGE,  strain,            3) \
+X(a, STATIC,   SINGULAR, BYTES,    cogging,           4)
 #define PB_PersistentConfiguration_CALLBACK NULL
 #define PB_PersistentConfiguration_DEFAULT NULL
 #define PB_PersistentConfiguration_motor_MSGTYPE PB_MotorCalibration
@@ -601,16 +607,16 @@ extern const pb_msgdesc_t PB_StrainCalibration_msg;
 #define PB_FirmwareEnd_size                      0
 #define PB_FirmwareStatus_size                   10
 #define PB_Follow_size                           12
-#define PB_FromSmartKnob_size                    264
+#define PB_FromSmartKnob_size                    354
 #define PB_Log_size                              258
 #define PB_MotorCalibration_size                 15
-#define PB_PersistentConfiguration_size          47
+#define PB_PersistentConfiguration_size          306
 #define PB_PlayHaptic_size                       2
 #define PB_RequestState_size                     0
-#define PB_SmartKnobConfig_size                  200
-#define PB_SmartKnobState_size                   227
+#define PB_SmartKnobConfig_size                  321
+#define PB_SmartKnobState_size                   348
 #define PB_StrainCalibration_size                22
-#define PB_ToSmartknob_size                      212
+#define PB_ToSmartknob_size                      333
 
 #ifdef __cplusplus
 } /* extern "C" */

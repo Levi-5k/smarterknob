@@ -48,7 +48,7 @@ PB_BIND(PB_FirmwareEnd, PB_FirmwareEnd, AUTO)
 PB_BIND(PB_FirmwareStatus, PB_FirmwareStatus, AUTO)
 
 
-PB_BIND(PB_PersistentConfiguration, PB_PersistentConfiguration, AUTO)
+PB_BIND(PB_PersistentConfiguration, PB_PersistentConfiguration, 2)
 
 
 PB_BIND(PB_MotorCalibration, PB_MotorCalibration, AUTO)

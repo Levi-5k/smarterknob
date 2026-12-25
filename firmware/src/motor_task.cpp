@@ -66,16 +66,73 @@ struct FollowTuning {
     float hand = 0.004f;
     float hand_fine = 0.004f;
     float hand_swing = 0.004f;
+    // Share of the saved cogging map added to the drive while following
+    float cogging = 0.6f;
 };
 static const size_t FOLLOW_TUNING_COUNT = sizeof(FollowTuning) / sizeof(float);
 // A command slower than this is standing still, and the integral lets go
 static const float FOLLOW_MOVING_RAD_PER_SEC = 0.005f;
 static const float FOLLOW_INTEGRAL_FADE_SECONDS = 0.05f;
+static const float FOLLOW_COGGING_RAMP_SECONDS = 0.2f;
 static const uint32_t FOLLOW_REPORT_MILLIS = 1000;
 // Shaft error in 0.1 mrad, drive in mV, speed in 0.01 rad/s
 static const size_t FOLLOW_TRACE_SAMPLES = 256;
 static const size_t FOLLOW_TRACE_PER_LINE = 16;
 static int16_t follow_trace[FOLLOW_TRACE_SAMPLES][3];
+
+static const size_t COGGING_BINS = 256;
+static const size_t COGGING_PER_LINE = 16;
+static const float COGGING_SPEED_RAD_PER_SEC = 0.2f;
+static const float COGGING_WARMUP_RAD = 0.8f;
+static const float COGGING_WIDTH_RAD = 1.6f * _PI / 180.0f;
+static const float COGGING_UNIT_VOLTS = 0.005f;
+enum class CoggingState : uint8_t { IDLE, WARMUP_FWD, RECORD_FWD, WARMUP_REV, RECORD_REV, DUMP };
+static float cogging_sum[2][COGGING_BINS];
+static uint16_t cogging_count[2][COGGING_BINS];
+static int8_t cogging_table[COGGING_BINS];
+static bool cogging_table_valid = false;
+
+static float coggingVolts(float shaft_angle) {
+    if (!cogging_table_valid) {
+        return 0.0f;
+    }
+    float wrapped = fmodf(shaft_angle, _2PI);
+    if (wrapped < 0.0f) {
+        wrapped += _2PI;
+    }
+    float pos = wrapped * (COGGING_BINS / _2PI) - 0.5f;
+    if (pos < 0.0f) {
+        pos += COGGING_BINS;
+    }
+    const int b0 = (int)pos & (COGGING_BINS - 1);
+    const int b1 = (b0 + 1) & (COGGING_BINS - 1);
+    const float frac = pos - (int)pos;
+    return (cogging_table[b0] + frac * (cogging_table[b1] - cogging_table[b0])) * COGGING_UNIT_VOLTS;
+}
+
+static void finalizeCoggingSweep(float sum[COGGING_BINS], const uint16_t count[COGGING_BINS]) {
+    for (size_t b = 0; b < COGGING_BINS; b++) {
+        sum[b] = count[b] ? sum[b] / count[b] : 0.0f;
+    }
+    for (size_t b = 0; b < COGGING_BINS; b++) {
+        if (count[b] != 0) continue;
+        size_t prev = (b + COGGING_BINS - 1) & (COGGING_BINS - 1);
+        size_t dist_prev = 1;
+        while (dist_prev < COGGING_BINS && count[prev] == 0) {
+            prev = (prev + COGGING_BINS - 1) & (COGGING_BINS - 1);
+            dist_prev++;
+        }
+        size_t next = (b + 1) & (COGGING_BINS - 1);
+        size_t dist_next = 1;
+        while (dist_next < COGGING_BINS && count[next] == 0) {
+            next = (next + 1) & (COGGING_BINS - 1);
+            dist_next++;
+        }
+        if (dist_prev < COGGING_BINS) {
+            sum[b] = (sum[prev] * dist_next + sum[next] * dist_prev) / (dist_prev + dist_next);
+        }
+    }
+}
 
 // Passive micro-vibration detection (reduces spring gain + widens deadzone when buzzing; never injects delayed velocity)
 static const float VIB_BARELY_MOVING_RAD_PER_SEC = 1.2f;
@@ -87,7 +144,7 @@ static const float VIB_MIN_VEL_OSC_RAD_PER_SEC = 0.65f;
 static const float VIB_MAX_GAIN_REDUCTION = 0.75f;
 
 
-MotorTask::MotorTask(const uint8_t task_core, Configuration& configuration) : Task("Motor", 4000, 1, task_core), configuration_(configuration) {
+MotorTask::MotorTask(const uint8_t task_core, Configuration& configuration) : Task("Motor", 8192, 1, task_core), configuration_(configuration) {
     queue_ = xQueueCreate(5, sizeof(Command));
     assert(queue_ != NULL);
 }
@@ -182,6 +239,10 @@ void MotorTask::run() {
     delay(10);
 
     PB_PersistentConfiguration c = configuration_.get();
+    if (c.cogging.size == COGGING_BINS) {
+        memcpy(cogging_table, c.cogging.bytes, COGGING_BINS);
+        cogging_table_valid = true;
+    }
     motor.pole_pairs = c.motor.calibrated ? c.motor.pole_pairs : 7;
     motor.initFOC(c.motor.zero_electrical_offset, c.motor.direction_cw ? Direction::CW : Direction::CCW);
 
@@ -207,6 +268,7 @@ void MotorTask::run() {
     FollowTrack follow_track;
     FollowTuning follow_tuning;
     float follow_integral = 0;
+    float follow_cogging_scale = 0;
     uint8_t follow_integral_nonce = 0;
     float follow_last_error = 0;
     // A trace waits out its delay once following starts, fills, then goes out a line at a time
@@ -218,6 +280,16 @@ void MotorTask::run() {
     size_t trace_count = 0;
     size_t trace_sent = 0;
     uint32_t trace_sent_ms = 0;
+    CoggingState cogging_state = CoggingState::IDLE;
+    float cogging_speed = COGGING_SPEED_RAD_PER_SEC;
+    float cogging_origin = 0;
+    float cogging_phase_start = 0;
+    uint32_t cogging_phase_ms = 0;
+    size_t cogging_sent = 0;
+    uint32_t cogging_sent_ms = 0;
+    uint16_t cogging_min_samples = 0;
+    uint16_t cogging_empty_bins = 0;
+    bool cogging_saved = false;
     // How well the knob followed over the last report period
     uint32_t follow_report_ms = 0;
     uint32_t follow_loops = 0;
@@ -280,6 +352,8 @@ void MotorTask::run() {
         if (xQueueReceive(queue_, &command, 0) == pdTRUE) {
             switch (command.command_type) {
                 case CommandType::CALIBRATE:
+                    cogging_state = CoggingState::IDLE;
+                    follow_track.hand_rad = follow_tuning.hand;
                     virtual_velocity = 0.0f;
                     velocity_lpf = 0.0f;
                     windowed_velocity = 0.0f;
@@ -350,6 +424,8 @@ void MotorTask::run() {
                         last_coast_stop_ms = 0;
                         vib_level = 0.0f;
                         vib_prev_osc_sign = 0;
+                        cogging_state = CoggingState::IDLE;
+                        follow_track.hand_rad = follow_tuning.hand;
                         follow_track.cancel();
                     }
 
@@ -422,6 +498,10 @@ void MotorTask::run() {
                     break;
                 }
                 case CommandType::FOLLOW: {
+                    if (cogging_state != CoggingState::IDLE) {
+                        cogging_state = CoggingState::IDLE;
+                        follow_track.hand_rad = follow_tuning.hand;
+                    }
                     if (command.data.follow.cancel) {
                         follow_track.cancel();
                     } else {
@@ -438,13 +518,15 @@ void MotorTask::run() {
                             fields[i] = bench.values[i];
                         }
                         follow_track.max_lead_rad = follow_tuning.max_lead;
-                        follow_track.hand_rad = follow_tuning.hand;
+                        if (cogging_state == CoggingState::IDLE || cogging_state == CoggingState::DUMP) {
+                            follow_track.hand_rad = follow_tuning.hand;
+                        }
                         follow_track.hand_fine_rad = follow_tuning.hand_fine;
                         follow_track.hand_swing_seconds = follow_tuning.hand_swing;
-                        snprintf(report_buf_, sizeof(report_buf_), "bench tune %.2f %.3f %.0f %.2f %.4f %.1f %.3f %.4f %.4f %.4f",
+                        snprintf(report_buf_, sizeof(report_buf_), "bench tune %.2f %.3f %.0f %.2f %.4f %.1f %.3f %.4f %.4f %.4f %.2f",
                             follow_tuning.strength, follow_tuning.derivative, follow_tuning.integral, follow_tuning.integral_max,
                             follow_tuning.integral_reach, follow_tuning.integral_release, follow_tuning.max_lead,
-                            follow_tuning.hand, follow_tuning.hand_fine, follow_tuning.hand_swing);
+                            follow_tuning.hand, follow_tuning.hand_fine, follow_tuning.hand_swing, follow_tuning.cogging);
                         log(report_buf_);
                     } else if (bench.test == 1) {
                         follow_track.cancel();
@@ -466,6 +548,24 @@ void MotorTask::run() {
                         trace_skipped = 0;
                         trace_count = 0;
                         trace_sent = 0;
+                    } else if (bench.test == 3) {
+                        cogging_speed = bench.values_count > 0 && bench.values[0] > 0.02f
+                            ? CLAMP<float>(bench.values[0], 0.05f, 2.0f)
+                            : COGGING_SPEED_RAD_PER_SEC;
+                        memset(cogging_sum, 0, sizeof(cogging_sum));
+                        memset(cogging_count, 0, sizeof(cogging_count));
+                        virtual_velocity = 0.0f;
+                        inertia_hand_driven = false;
+                        follow_integral = 0;
+                        follow_last_error = 0;
+                        cogging_origin = rotation_sign * motor.shaftAngle();
+                        cogging_phase_start = cogging_origin;
+                        cogging_phase_ms = millis();
+                        follow_track.cancel();
+                        follow_track.hand_rad = 0.0f;
+                        follow_track.set(2000.0f, -cogging_speed / COGGING_WIDTH_RAD, 2000.0f);
+                        cogging_state = CoggingState::WARMUP_FWD;
+                        log("bench cog start");
                     }
                     break;
                 }
@@ -596,6 +696,12 @@ void MotorTask::run() {
             current_detent_center = shaft_angle * IDLE_CORRECTION_RATE_ALPHA + current_detent_center * (1 - IDLE_CORRECTION_RATE_ALPHA);
         }
 
+        const bool cogging_active = cogging_state != CoggingState::IDLE && cogging_state != CoggingState::DUMP;
+        if (cogging_active) {
+            // Keep the host's position untouched while the bench sweep turns the shaft
+            current_detent_center = shaft_angle + latest_sub_position_unit * config.position_width_radians;
+        }
+
         // Check where we are relative to the current nearest detent; update our position if we've moved far enough to snap to another detent
         float angle_to_detent_center = shaft_angle - current_detent_center;
 
@@ -641,14 +747,21 @@ void MotorTask::run() {
             fminf(config.position_width_radians * dz_pct, dz_rad));
 
         // Strictly one-sided instant endstop check (zero exit delay so it never pushes inward past the wall!)
-        bool out_of_bounds = num_positions > 0
+        bool out_of_bounds = !cogging_active && num_positions > 0
             && ((angle_to_detent_center > 0.0f && current_position == config.min_position)
                 || (angle_to_detent_center < 0.0f && current_position == config.max_position));
 
-        // While following, a spring around the commanded position replaces the detents; endstops still win
-        const float follow_error = follow_track.advance(dt, current_position + latest_sub_position_unit,
-            config.position_width_radians, num_positions > 0, config.min_position, config.max_position);
-        const bool following = follow_track.active && !out_of_bounds;
+        // While following, a spring around the commanded position replaces the detents; past an end,
+        // whichever of it and the endstop pushes harder inward is used
+        const float active_width_rad = cogging_active ? COGGING_WIDTH_RAD : config.position_width_radians;
+        const float active_position = cogging_active
+            ? (2000.0f - (shaft_angle - cogging_origin) / COGGING_WIDTH_RAD)
+            : (current_position + latest_sub_position_unit);
+        const float follow_error = follow_track.advance(dt, active_position, active_width_rad,
+            cogging_active || num_positions > 0,
+            cogging_active ? 0 : config.min_position,
+            cogging_active ? 4000 : config.max_position);
+        const bool following = follow_track.active;
 
         // Multi-detent travel gate: prevents strong coarse detent self-snaps (< 1.1 detent widths)
         // from falsely triggering flywheel coasting or collapsing detent_scale
@@ -837,15 +950,11 @@ void MotorTask::run() {
         float vib_d_scale = 1.0f - 0.95f * vib_applied;
         float raw_p = out_of_bounds
             ? fminf(MAX_STABLE_SPRING_P, config.endstop_strength_unit * 4.0f)
-            : following
-            ? fminf(MAX_STABLE_SPRING_P, follow_tuning.strength * FOC_PID_P)
             : fminf(MAX_STABLE_SPRING_P, config.detent_strength_unit * FOC_PID_P * detent_scale);
         motor.PID_velocity.limit = FOC_VOLTAGE_LIMIT;
         motor.PID_velocity.P = raw_p * vib_gain_scale;
         // Scale derivative by 0.2x for 5 kHz vs original 1 kHz Ts, plus speed curve & vibration suppression
-        motor.PID_velocity.D = out_of_bounds ? 0.0f
-            : following ? (follow_tuning.derivative * vib_d_scale)
-            : (configured_pid_d * 0.2f * detent_scale * vib_d_scale);
+        motor.PID_velocity.D = out_of_bounds ? 0.0f : (configured_pid_d * 0.2f * detent_scale * vib_d_scale);
 
         float applied_torque = 0.0f;
         float detent_torque = 0.0f;
@@ -870,15 +979,18 @@ void MotorTask::run() {
             }
             float settle_damping = 0.0f;
             if (following) {
-                detent_torque = motor.PID_velocity.P * follow_error + motor.PID_velocity.D * (follow_error - follow_last_error) / dt;
-                const float commanded_velocity = follow_track.commanded_per_second * config.position_width_radians;
+                const float follow_p = fminf(MAX_STABLE_SPRING_P, follow_tuning.strength * FOC_PID_P);
+                const float follow_damping = follow_tuning.derivative * (follow_error - follow_last_error) / dt;
+                const float commanded_velocity = follow_track.commanded_per_second * active_width_rad;
                 if (follow_track.hand_nonce != follow_integral_nonce) {
                     // It was pushing the way the motor was going; the hand has not asked for that
                     follow_integral_nonce = follow_track.hand_nonce;
                     follow_integral = 0;
+                    follow_cogging_scale = 0;
                 } else if (fabsf(commanded_velocity) < FOLLOW_MOVING_RAD_PER_SEC) {
                     // Left on, it would wind up against a held knob and hunt around a resting one
                     follow_integral -= follow_integral * fminf(1.0f, dt / FOLLOW_INTEGRAL_FADE_SECONDS);
+                    follow_cogging_scale -= follow_cogging_scale * fminf(1.0f, dt / FOLLOW_INTEGRAL_FADE_SECONDS);
                 } else {
                     // Counting only a little of a large error keeps it from winding up while the shaft sticks; what
                     // it has built would then throw the shaft past the command, so there it lets go fast
@@ -887,8 +999,22 @@ void MotorTask::run() {
                         : CLAMP<float>(follow_error, -follow_tuning.integral_reach, follow_tuning.integral_reach);
                     follow_integral = CLAMP<float>(follow_integral + follow_tuning.integral * counted * dt,
                         -follow_tuning.integral_max, follow_tuning.integral_max);
+                    follow_cogging_scale += (1.0f - follow_cogging_scale) * fminf(1.0f, dt / FOLLOW_COGGING_RAMP_SECONDS);
                 }
-                settle_damping = follow_integral;
+                if (out_of_bounds && (angle_to_detent_center < 0.0f ? follow_integral < 0.0f : follow_integral > 0.0f)) {
+                    follow_integral = 0;
+                }
+                const float cogging_feed = (!cogging_active && follow_tuning.cogging != 0.0f)
+                    ? follow_tuning.cogging * follow_cogging_scale * coggingVolts(shaft_angle)
+                    : 0.0f;
+                float push = follow_p * follow_error + follow_integral + cogging_feed;
+                if (out_of_bounds) {
+                    const float endstop_torque = motor.PID_velocity(input);
+                    if ((angle_to_detent_center < 0.0f ? endstop_torque - push : push - endstop_torque) > 0.0f) {
+                        push = endstop_torque;
+                    }
+                }
+                detent_torque = push + follow_damping;
             } else {
                 detent_torque = motor.PID_velocity(input);
                 if (!out_of_bounds && virtual_velocity == 0.0f && in_active_detent && config.position_width_radians >= radians(3.0f)) {
@@ -931,9 +1057,10 @@ void MotorTask::run() {
         }
 
         // The knob cannot be watched from outside its case, so it says once a second how following is going
-        const float follow_position = current_position + latest_sub_position_unit;
+        const float follow_position = active_position;
         if (!follow_track.active) {
             follow_integral = 0;
+            follow_cogging_scale = 0;
             follow_loops = 0;
             follow_report_ms = now_ms;
             follow_reported_nonce = follow_track.hand_nonce;
@@ -957,7 +1084,7 @@ void MotorTask::run() {
             follow_torque_sum += fabsf(applied_torque);
             follow_vib_max = fmaxf(follow_vib_max, vib_level);
             if (now_ms - follow_window_ms >= 20) {
-                const float speed = -(follow_position - follow_window_position) * config.position_width_radians * 1000.0f / (now_ms - follow_window_ms);
+                const float speed = -(follow_position - follow_window_position) * active_width_rad * 1000.0f / (now_ms - follow_window_ms);
                 follow_speed_min = fminf(follow_speed_min, speed);
                 follow_speed_max = fmaxf(follow_speed_max, speed);
                 follow_window_ms = now_ms;
@@ -981,8 +1108,8 @@ void MotorTask::run() {
                     (int)(100 * follow_held_loops / follow_loops),
                     (unsigned)hands,
                     (unsigned)follow_run_hands,
-                    -(follow_position - follow_reported_position) * config.position_width_radians * 1000.0f / (now_ms - follow_report_ms),
-                    -follow_track.target_per_second * config.position_width_radians,
+                    -(follow_position - follow_reported_position) * active_width_rad * 1000.0f / (now_ms - follow_report_ms),
+                    -follow_track.target_per_second * active_width_rad,
                     follow_speed_min,
                     follow_speed_max,
                     follow_position);
@@ -992,6 +1119,102 @@ void MotorTask::run() {
                 follow_reported_nonce = follow_track.hand_nonce;
                 follow_reported_position = follow_position;
             }
+        }
+
+        if (cogging_active) {
+            float wrapped = fmodf(shaft_angle, _2PI);
+            if (wrapped < 0.0f) wrapped += _2PI;
+            const size_t bin = (size_t)(wrapped * (COGGING_BINS / _2PI)) & (COGGING_BINS - 1);
+            const uint32_t max_phase_ms = (uint32_t)((_2PI / cogging_speed) * 2500.0f) + 5000;
+            if (now_ms - cogging_phase_ms > max_phase_ms) {
+                follow_track.cancel();
+                follow_track.hand_rad = follow_tuning.hand;
+                follow_integral = 0;
+                cogging_state = CoggingState::IDLE;
+                log("bench done cogging timeout");
+            } else if (cogging_state == CoggingState::WARMUP_FWD) {
+                if (shaft_angle - cogging_phase_start >= COGGING_WARMUP_RAD) {
+                    cogging_phase_start = shaft_angle;
+                    cogging_phase_ms = now_ms;
+                    cogging_state = CoggingState::RECORD_FWD;
+                }
+            } else if (cogging_state == CoggingState::RECORD_FWD) {
+                cogging_sum[0][bin] += applied_torque;
+                if (cogging_count[0][bin] < 65535) cogging_count[0][bin]++;
+                if (shaft_angle - cogging_phase_start >= _2PI) {
+                    follow_integral = 0;
+                    follow_last_error = 0;
+                    follow_track.cancel();
+                    follow_track.set(active_position, cogging_speed / COGGING_WIDTH_RAD, active_position);
+                    cogging_phase_start = shaft_angle;
+                    cogging_phase_ms = now_ms;
+                    cogging_state = CoggingState::WARMUP_REV;
+                }
+            } else if (cogging_state == CoggingState::WARMUP_REV) {
+                if (cogging_phase_start - shaft_angle >= COGGING_WARMUP_RAD) {
+                    cogging_phase_start = shaft_angle;
+                    cogging_phase_ms = now_ms;
+                    cogging_state = CoggingState::RECORD_REV;
+                }
+            } else if (cogging_state == CoggingState::RECORD_REV) {
+                cogging_sum[1][bin] += applied_torque;
+                if (cogging_count[1][bin] < 65535) cogging_count[1][bin]++;
+                if (cogging_phase_start - shaft_angle >= _2PI) {
+                    follow_track.cancel();
+                    follow_track.hand_rad = follow_tuning.hand;
+                    follow_integral = 0;
+                    cogging_min_samples = 65535;
+                    cogging_empty_bins = 0;
+                    for (size_t d = 0; d < 2; d++) {
+                        for (size_t b = 0; b < COGGING_BINS; b++) {
+                            if (cogging_count[d][b] == 0) cogging_empty_bins++;
+                            if (cogging_count[d][b] < cogging_min_samples) cogging_min_samples = cogging_count[d][b];
+                        }
+                        finalizeCoggingSweep(cogging_sum[d], cogging_count[d]);
+                    }
+                    float mean = 0.0f;
+                    for (size_t b = 0; b < COGGING_BINS; b++) {
+                        mean += 0.5f * (cogging_sum[0][b] + cogging_sum[1][b]);
+                    }
+                    mean /= COGGING_BINS;
+                    for (size_t b = 0; b < COGGING_BINS; b++) {
+                        const float volts = 0.5f * (cogging_sum[0][b] + cogging_sum[1][b]) - mean;
+                        const int quantized = (int)roundf(volts / COGGING_UNIT_VOLTS);
+                        cogging_table[b] = (int8_t)CLAMP<int>(quantized, -128, 127);
+                    }
+                    cogging_table_valid = true;
+                    motor.move(0);
+                    motor.loopFOC();
+                    cogging_saved = configuration_.setCoggingAndSave(cogging_table, COGGING_BINS);
+                    last_loop_us = micros();
+                    last_vel_sample_us = last_loop_us;
+                    prev_vel_angle = rotation_sign * motor.shaftAngle();
+                    prev_travel_angle = prev_vel_angle;
+                    now_ms = millis();
+                    cogging_sent = 0;
+                    cogging_sent_ms = now_ms;
+                    cogging_state = CoggingState::DUMP;
+                }
+            }
+        } else if (cogging_state == CoggingState::DUMP && now_ms - cogging_sent_ms >= 40) {
+            if (cogging_sent < COGGING_BINS) {
+                int length = snprintf(report_buf_, sizeof(report_buf_), "bench cog %03u ", (unsigned)cogging_sent);
+                for (size_t i = 0; i < COGGING_PER_LINE; i++) {
+                    const size_t b = cogging_sent + i;
+                    const int16_t fwd = (int16_t)CLAMP<float>(roundf(cogging_sum[0][b] * 10000.0f), -32000.0f, 32000.0f);
+                    const int16_t rev = (int16_t)CLAMP<float>(roundf(cogging_sum[1][b] * 10000.0f), -32000.0f, 32000.0f);
+                    length += snprintf(report_buf_ + length, sizeof(report_buf_) - length, "%04x%04x",
+                        (uint16_t)fwd, (uint16_t)rev);
+                }
+                log(report_buf_);
+                cogging_sent += COGGING_PER_LINE;
+            } else {
+                snprintf(report_buf_, sizeof(report_buf_), "bench done cogging min=%u empty=%u saved=%d",
+                    (unsigned)cogging_min_samples, (unsigned)cogging_empty_bins, cogging_saved ? 1 : 0);
+                log(report_buf_);
+                cogging_state = CoggingState::IDLE;
+            }
+            cogging_sent_ms = now_ms;
         }
 
         if (trace_armed) {
@@ -1042,7 +1265,7 @@ void MotorTask::run() {
                 .config = config,
                 .press_nonce = 0,
                 .follow_hand_nonce = follow_track.hand_nonce,
-                .following = follow_track.active,
+                .following = follow_track.active && !cogging_active,
             });
             last_publish = now_ms;
         }

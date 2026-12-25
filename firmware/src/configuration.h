@@ -20,6 +20,7 @@ class Configuration {
         PB_PersistentConfiguration get();
         bool setMotorCalibrationAndSave(PB_MotorCalibration& motor_calibration);
         bool setStrainCalibrationAndSave(PB_StrainCalibration& strain_calibration);
+        bool setCoggingAndSave(const int8_t* cogging, size_t count);
 
     private:
         SemaphoreHandle_t mutex_;
